@@ -79,6 +79,21 @@ if not hasattr(ProfileManager, 'set_check_for_addon_updates'):
     # Earlier releases check add-on updates daily, without a setting. From 2.1.66
     # the application update check follows as on_done, unconditionally in 23.10-24.6.
     aqt.main.AnkiQt.maybe_check_for_addon_updates = lambda *args, **kwargs: None
+unhandled = []
+def error_dialog(text, *args, **kwargs):
+    """Record errors Anki would report in a dialog. Before 25.02, its stderr handler
+    and operation failures open modal dialogs, stalling the scenario until killed."""
+    if 'wasyncore.py' in text and 'Bad file descriptor' in text:
+        # Anki's waitress media server can die in select() (Pylons/waitress#468).
+        # Web views stop loading assets, which later GUI waits would report.
+        print('KNOWN UPSTREAM RACE: Anki media server select() failed', flush=True)
+        return
+    unhandled.append(RuntimeError(text))
+    print('UNHANDLED GUI ERROR DIALOG:', text, flush=True)
+import aqt.errors
+for name in ('showText', 'showWarning'):
+    if hasattr(aqt.errors, name):
+        setattr(aqt.errors, name, error_dialog)
 app = aqt._run(['anki', '-b', str(base), '-p', 'User 1', '-l', 'en'], exec=False)
 
 
@@ -99,7 +114,6 @@ owner = AnkiConnect()
 if Edit is not None:
     Edit.register_with_anki()
 owner.runtime.register_hooks()
-unhandled = []
 def upstream_race(error, traceback):
     """Anki 23.10+ measures the bottom bar while leaving review, racing its re-render."""
     import traceback as tb
