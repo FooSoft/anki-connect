@@ -1083,6 +1083,21 @@
     },
     {
       "source": "tests_api/test_compatibility.py",
+      "case": "test_tags_containing_spaces_are_split_as_anki_stores_them",
+      "layer": "native-service",
+      "outcome": "success",
+      "v1": [
+        "tags.add",
+        "tags.remove",
+        "tags.replace"
+      ],
+      "legacy": [
+        "replaceTags"
+      ],
+      "notes": "Real disposable collection; a tag string containing a space or U+3000 is split into tags the way Anki saves it, so tags.remove and tags.replace undo what tags.add stored and a repeated tags.add reports changed false. tags.replace changes only notes that have every tag in from, ignoring case; a blank from changes nothing. Legacy calls bind the public signature but bypass HTTP and the public dispatcher."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
       "case": "test_legacy_scoped_duplicate_checks_skip_native_cloze_validation",
       "layer": "legacy-forwarder",
       "outcome": "success",

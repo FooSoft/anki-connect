@@ -1207,3 +1207,27 @@ def test_adding_tags_a_note_already_has_leaves_it_unchanged(native):
     assert (note.tags, note.mod, note.usn) == (['Present'], 1, 0)
     assert call(service, 'tags.add', noteIds=[str(id)], tags=['New', 'new'])['items'][0]['result'] == {'changed': True}
     assert service.col.get_note(id).tags == ['New', 'Present']
+
+
+def test_tags_containing_spaces_are_split_as_anki_stores_them(native):
+    owner, service = native
+    ids = [call(service, 'notes.create', **note_input(f'spaced {n}'))['noteId'] for n in range(3)]
+
+    def tags(n):
+        return service.col.get_note(int(ids[n])).tags
+
+    # Anki saves "a b" as two tags; U+3000 (ideographic space) separates tags too.
+    call(service, 'tags.add', noteIds=ids, tags=['a b', 'C\u3000d'])
+    assert [tags(n) for n in range(3)] == [['a', 'b', 'C', 'd']] * 3
+    assert call(service, 'tags.add', noteIds=ids[:1], tags=['B A']) == {
+        'items': [{'index': 0, 'result': {'changed': False}}]}
+    assert call(service, 'tags.remove', noteIds=ids[:1], tags=['a b', 'C\u3000d']) == {
+        'items': [{'index': 0, 'result': {'changed': True}}]}
+    assert tags(0) == []
+    # tags.replace changes a note only when it has every tag in "from".
+    assert call(service, 'tags.replace', allNotes=True, **{'from': 'a z', 'to': 'g'}) == {'changedCount': 0}
+    assert call(service, 'tags.replace', allNotes=True, **{'from': ' ', 'to': 'g'}) == {'changedCount': 0}
+    assert call(service, 'tags.replace', noteIds=ids, **{'from': 'c D', 'to': 'e f'}) == {'changedCount': 2}
+    assert tags(1) == ['a', 'b', 'e', 'f']
+    assert old(native, 'replaceTags', notes=[int(ids[2])], tag_to_replace='a b', replace_with_tag='g') is None
+    assert tags(2) == ['e', 'f', 'g']

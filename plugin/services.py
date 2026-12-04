@@ -555,7 +555,7 @@ class Services:
         def mutate(id):
             note = self.note(id)
             before = list(note.tags)
-            for tag in tags:
+            for tag in [part for entry in tags for part in self.col.tags.split(entry)]:
                 note.remove_tag(tag) if remove else note.has_tag(tag) or note.add_tag(tag)
             if before != note.tags:
                 self.change(self.col.update_note(note))
@@ -570,11 +570,11 @@ class Services:
 
     def tags_replace(self, **params):
         ids = params.get('noteIds') if 'noteIds' in params else [str(id) for id in self.col.find_notes('')]
-        changed = []
+        changed, old = [], [tag.lower() for tag in self.col.tags.split(params['from'])]
         for id in set(ids):
             note = self.note(id)
-            if note.has_tag(params['from']):
-                note.remove_tag(params['from'])
+            if old and all(note.has_tag(tag) for tag in old):
+                note.tags = [tag for tag in note.tags if tag.lower() not in old]
                 note.add_tag(params['to'])
                 changed.append(note)
         if not hasattr(self.col, 'update_notes'):
