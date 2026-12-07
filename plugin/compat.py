@@ -74,6 +74,9 @@ def on_op_finished(mw, changes, initiator=None):
     if isinstance(changes, LegacyChanges):
         # Releases before 2.1.45 have no change tracking; refresh every screen.
         mw.reset()
+        # Python holds the write transaction until 23.10.1; like the Add dialog, give Anki's
+        # autosave (at most every 5 minutes before 2.1.45) a chance to commit it.
+        mw.autosave()
         return
     # Anki 2.1.45-2.1.65 inline the same steps in CollectionOp._finish_op.
     mw.update_undo_actions()

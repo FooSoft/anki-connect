@@ -86,6 +86,35 @@ def test_native_collection_round_trip(native):
     call(service, 'statistics.getSummary', deck={'id': deck['id']})
 
 
+def test_completed_writes_are_committed_to_disk(native, monkeypatch, tmp_path):
+    import shutil
+    import sqlite3
+    import aqt
+    owner, service = native
+    col = service.col
+    # AnkiQt.autosave saves through the collection; releases from 23.10.1 save automatically.
+    mw = SimpleNamespace(col=col, reset=lambda: None, update_undo_actions=lambda: None,
+                         autosave=getattr(col, 'autosave', lambda: None))
+    monkeypatch.setattr(aqt, 'mw', mw)
+    note = call(service, 'notes.create', noteType={'name': 'Basic'}, deck={'name': 'Default'},
+                fields={'Front': 'durable'})
+    if hasattr(col, '_lastSave'):
+        # Before 2.1.45 autosave commits only when 5 minutes have passed since the last save.
+        col._lastSave -= 301
+    owner.runtime.finish_changes(service)
+    # The collection holds an exclusive lock, so read a copy of its files, as a backup would.
+    copy = tmp_path / 'copy'
+    copy.mkdir()
+    for path in Path(col.path).parent.glob(Path(col.path).name + '*'):
+        if not path.name.endswith('-shm'):
+            shutil.copy(path, copy / path.name)
+    db = sqlite3.connect(str(copy / Path(col.path).name))
+    try:
+        assert db.execute('select count() from notes where id = ?', (int(note['noteId']),)).fetchone() == (1,)
+    finally:
+        db.close()
+
+
 def test_scheduler_queue_preserves_native_order_without_consuming_cards(native):
     owner, service = native
     created = [call(service, 'notes.create', noteType={'name': 'Basic'}, deck={'name': 'Default'},
