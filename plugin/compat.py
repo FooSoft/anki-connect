@@ -62,8 +62,30 @@ def macos_helper():
     return helper
 
 
+def _refresh_browser_rows(changes):
+    """Refetch the Browser's current and single selected rows while the table is unblocked.
+
+    The Browser reads these cards from cached rows after an operation, and a focused
+    Browser first starts a sidebar refresh that blocks the table, leaving stale rows.
+    Anki 2.1.50-2.1.52 then raise NotFoundError for a card deleted outside the Browser;
+    a refetched row marks it deleted. Anki's own deletes move the selection first."""
+    if not getattr(changes, 'browser_table', False):
+        return
+    table = getattr(aqt.dialogs._dialogs.get('Browser', (None, None))[1], 'table', None)
+    model = getattr(table, '_model', None)
+    if not hasattr(model, 'mark_cache_stale') or getattr(model, '_block_updates', True):
+        return
+    indexes = [table._current()] + (table._selected() if table.len_selection() == 1 else [])
+    model.mark_cache_stale()
+    for index in indexes:
+        if index.isValid():
+            model.get_row(index)
+
+
 def on_op_finished(mw, changes, initiator=None):
     """Notify Anki's GUI of a native operation, as CollectionOp does."""
+    if not isinstance(changes, LegacyChanges):
+        _refresh_browser_rows(changes)
     try:
         from aqt.operations import on_op_finished as finished
     except ImportError:
@@ -115,6 +137,31 @@ def gui_hook(name):
     if hook is None and name in LEGACY_GUI_HOOKS:
         return _LegacyHook(LEGACY_GUI_HOOKS[name])
     return hook
+
+
+# Collection notification hooks that the Browser of 2.1.24-2.1.26 handles by refreshing
+# its sidebar through a Qt timer; Anki itself fires them only on the main thread.
+MAIN_THREAD_COLLECTION_HOOKS = ('tag_list_did_update', 'deck_added', 'note_type_added')
+
+
+def deliver_collection_hooks_on_main(mw):
+    """Run the listed notification hooks on the main thread when background collection
+    work fires them. Later releases lack these hooks; installing twice is harmless."""
+    import threading
+    from anki import hooks
+    for name in MAIN_THREAD_COLLECTION_HOOKS:
+        hook = getattr(hooks, name, None)
+        if hook is None or getattr(type(hook), '_main_thread_delivery', False):
+            continue
+        native_call = type(hook).__call__
+
+        def call(self, *args, native_call=native_call):
+            if threading.current_thread() is threading.main_thread():
+                native_call(self, *args)
+            else:
+                mw.taskman.run_on_main(lambda: native_call(self, *args))
+        # Python looks up __call__ on the type, so retype the shared instance in place.
+        hook.__class__ = type(type(hook).__name__, (type(hook),), {'__call__': call, '_main_thread_delivery': True})
 
 
 def register_collection_close(callback):
@@ -578,6 +625,33 @@ def import_dialog(mw, args):
             self.web = _ClosedWebView()
 
     return Dialog(mw, args)
+
+
+# Callbacks for the import page's completion report; see watch_import_done.
+_import_done_listeners = []
+
+
+def watch_import_done(mw, callback):
+    """Call callback on the main thread when an import page reports completion.
+
+    Anki 23.10-25.7 mark the dialog complete (non-modal) only while it is the active
+    window, so a dialog without focus never shows that it finished. The page's report
+    follows the import's queued operation notifications. Returns an unsubscribe function,
+    or None where the report handler is unavailable."""
+    import aqt.mediasrv
+    handlers = getattr(aqt.mediasrv, 'post_handlers', None)
+    original = handlers.get('importDone') if isinstance(handlers, dict) else None
+    if original is None:
+        return None
+    if not getattr(original, '_anki_connect_watch', False):
+        def import_done():
+            output = original()
+            mw.taskman.run_on_main(lambda: [listener() for listener in list(_import_done_listeners)])
+            return output
+        import_done._anki_connect_watch = True
+        handlers['importDone'] = import_done
+    _import_done_listeners.append(callback)
+    return lambda: callback in _import_done_listeners and _import_done_listeners.remove(callback)
 
 
 FEATURES = {

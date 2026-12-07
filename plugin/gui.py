@@ -378,10 +378,14 @@ class Gui:
         return {'cardId': str(card_id), 'reviewId': str(review), 'scheduling': self.service().scheduling_get(str(card_id))}
 
     def application_navigate(self, view, deck=None):
+        state = {'deckBrowser': 'deckBrowser', 'deckOverview': 'overview', 'review': 'review'}[view]
         if deck:
             value = self.service().resolve(deck, 'deck')
+            if state == 'review' == self.mw.state and int(self.mw.col.decks.selected()) == int(value['id']):
+                # Reloading the reviewer while its page still loads leaves it without scripts.
+                return {'changed': False}
             self.mw.col.decks.select(value['id'])
-        self.mw.moveToState({'deckBrowser': 'deckBrowser', 'deckOverview': 'overview', 'review': 'review'}[view])
+        self.mw.moveToState(state)
         return {'changed': True}
 
     def application_exit(self):
@@ -421,11 +425,19 @@ class Gui:
             if result.done:
                 return
             self.runtime.lifecycle_active = False
+            if unwatch:
+                unwatch()
             result.resolve(value, error)
         dialog_closed = []
+        def import_done():
+            if not (result.done or dialog_closed) and self.runtime.session == session:
+                QTimer.singleShot(0, lambda: finish({'completed': True}))
+        unwatch = compat.watch_import_done(self.mw, import_done)
         def closed(code):
             # The dialog deletes itself on close; scheduled polls must not touch it.
             dialog_closed.append(code)
+            if unwatch:
+                unwatch()
             if result.done:
                 return
             # Wait behind any in-progress native import before reporting cancellation.

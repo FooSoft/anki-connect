@@ -426,6 +426,18 @@ try:
         saved = aqt.mw.col.get_note(int(note['noteId']))
         assert (saved.fields, saved.tags) == (pushed.fields, pushed.tags), (saved.fields, saved.tags)
         if hasattr(browser, 'onTogglePreview'):
+            # A render deferred while Anki's own operation shows progress retries every
+            # 100ms through an unparented single shot, which outlives a newer render and
+            # touches the deleted dialog if it closes first. Wait until renders settle.
+            quiet_since = []
+            def renders_settled():
+                previewer = getattr(browser, '_previewer', None)
+                if previewer is not None and (getattr(previewer, '_timer', None) is not None or aqt.mw.progress.busy()):
+                    quiet_since.clear()
+                    return False
+                quiet_since[:] = quiet_since or [time.monotonic()]
+                return time.monotonic() - quiet_since[0] > 0.3
+            wait_until(renders_settled, description='Browser preview finishes its scheduled renders')
             browser.onTogglePreview()
             wait_until(lambda: not (getattr(browser, '_previewer', None) or getattr(browser, '_previewWindow', None)),
                        description='Browser preview closes')
@@ -717,8 +729,11 @@ try:
             assert old('guiDeckOverview', name='Default')
             assert aqt.mw.state == 'overview'
             assert old('guiDeckReview', name='Default')
-            call('application.navigate', view='review', deck={'name': 'Default'})
+            # Reloading the reviewer while its page loads would leave it without scripts.
+            assert call('application.navigate', view='review', deck={'name': 'Default'}) == {'changed': False}
             wait_until(lambda: aqt.mw.reviewer.card and aqt.mw.reviewer.state == 'question')
+            wait_until(page_ready(aqt.mw.reviewer.web, 'typeof _showQuestion === "function"'),
+                       description='Reviewer page keeps its scripts')
             review = call('reviewer.get')
             assert old('guiReviewActive')
             assert old('guiCurrentCard')['cardId'] == int(review['card']['id'])
@@ -813,8 +828,15 @@ try:
                     dialog.web.page().runJavaScript('(() => {const button = document.querySelector(".import")?.closest("button"); if (!button || button.disabled) return false; button.click(); return true;})()', checked)
                 return clicked
             return probe
+        def settle_main_screen():
+            # Anki defers the main screen's refresh after an operation until its window
+            # regains focus, which may start a collection operation after an idle wait.
+            screen = {'deckBrowser': aqt.mw.deckBrowser, 'overview': aqt.mw.overview}.get(aqt.mw.state)
+            if screen is not None:
+                screen.refresh_if_needed()
+            wait_until(idle, description='Settle native work before import')
         def start_import(path, allow_error=False):
-            wait_until(idle)
+            settle_main_screen()
             handle = result(owner.runtime.dispatcher.invoke('application.importFile', {'path': str(path)}))
             pending = owner.runtime.operations.completions[handle['operationId']]
             wait_until(lambda: pending.done or visible_import(path), description='Open import ' + path.name)
@@ -849,8 +871,7 @@ try:
         print('PASS import success', flush=True)
         legacy_csv = base / 'legacy.csv'
         legacy_csv.write_text('legacy imported front,legacy imported back\n')
-        wait_until(idle,
-                   description='Settle native work before legacy import')
+        settle_main_screen()
         print('START legacy import', flush=True)
         legacy_import = owner.handler_async({'action': 'guiImportFile', 'version': 6,
                                              'params': {'path': str(legacy_csv)}}, barrier=True)

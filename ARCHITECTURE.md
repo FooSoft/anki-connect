@@ -52,9 +52,13 @@ listener.
 Admission captures the active collection and opaque session on Qt's main thread.
 GUI operations stay there. Collection tasks use Anki's task manager with its
 serialized collection access and background-operation lifecycle counter. File
-reads/downloads use background tasks without collection access. Completion callbacks
-publish native changes through `on_op_finished` before resolving API replies.
-Failed operations also publish changes from successful prefixes.
+reads/downloads use background tasks without collection access. Core collection
+notification hooks (tag list, deck and note type additions) fired by that work are
+delivered on the main thread, as Anki itself fires them. Completion callbacks
+publish native changes through `on_op_finished` before resolving API replies. It
+first refreshes an open Browser's current and selected rows, so the Browser treats
+cards deleted outside it as deleted rather than failing to load them. Failed
+operations also publish changes from successful prefixes.
 
 ```mermaid
 flowchart LR

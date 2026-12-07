@@ -121,6 +121,7 @@ class Runtime:
     def register_hooks(self):
         compat.gui_hook('profile_will_close').append(self.invalidate_session)
         compat.register_collection_close(self.invalidate_session)
+        compat.deliver_collection_hooks_on_main(self.owner.window())
 
     def service(self):
         return Services(self, *self.capture())

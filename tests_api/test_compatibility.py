@@ -1154,6 +1154,65 @@ def test_collection_tasks_run_one_at_a_time_on_threaded_task_managers(monkeypatc
     assert order == [0, 1, 2, 3] and active[1] == 1
 
 
+def test_collection_notification_hooks_from_background_work_run_on_main_thread(monkeypatch):
+    """The 2.1.24-2.1.26 Browser refreshes its sidebar from these hooks with a Qt timer."""
+    import threading
+    from types import SimpleNamespace
+    from anki import hooks
+    names = [name for name in compat.MAIN_THREAD_COLLECTION_HOOKS if hasattr(hooks, name)]
+    if not names:
+        pytest.skip('This Anki release has no collection notification hooks.')
+    queued, calls = [], []
+    for name in names:
+        hook = getattr(hooks, name)
+        # Restore the native hook type after the test.
+        monkeypatch.setattr(hook, '__class__', type(hook))
+    mw = SimpleNamespace(taskman=SimpleNamespace(run_on_main=queued.append))
+    compat.deliver_collection_hooks_on_main(mw)
+    compat.deliver_collection_hooks_on_main(mw)
+    for name in names:
+        hook = getattr(hooks, name)
+        args = () if name == 'tag_list_did_update' else ({'name': 'item', 'id': 1},)
+        subscriber = lambda *received: calls.append((received, threading.current_thread() is threading.main_thread()))
+        hook.append(subscriber)
+        try:
+            worker = threading.Thread(target=hook, args=args)
+            worker.start()
+            worker.join(timeout=5)
+            assert calls == [] and len(queued) == 1
+            queued.pop()()
+            hook(*args)
+            assert calls == [(args, True)] * 2
+        finally:
+            hook.remove(subscriber)
+            calls.clear()
+
+
+def test_import_page_completion_report_notifies_watchers_after_native_handler(monkeypatch):
+    """Anki 23.10-25.7 leave an unfocused import dialog modal after completion."""
+    from types import SimpleNamespace
+    if compat.missing_feature('importDialog'):
+        pytest.skip('This Anki release has no import dialog.')
+    import aqt.mediasrv
+    monkeypatch.setattr(aqt.mediasrv, 'post_handlers', dict(aqt.mediasrv.post_handlers))
+    queued, calls = [], []
+    app = SimpleNamespace(activeWindow=lambda: None, activeModalWidget=lambda: None)
+    mw = SimpleNamespace(app=app, taskman=SimpleNamespace(run_on_main=queued.append))
+    monkeypatch.setattr(aqt, 'mw', mw, raising=False)
+    unwatch = compat.watch_import_done(mw, lambda: calls.append('first'))
+    compat.watch_import_done(mw, lambda: calls.append('second'))()
+    try:
+        assert aqt.mediasrv.post_handlers['importDone']() in (b'', None)
+        # Anki's own modality update is queued first.
+        assert len(queued) == 2 and calls == []
+        for task in queued:
+            task()
+        assert calls == ['first']
+    finally:
+        unwatch()
+    assert compat._import_done_listeners == []
+
+
 def test_atomic_creation_fallback_is_one_undo_step(native, monkeypatch):
     # Before 23.10 there is no native bulk add; force that path on later releases too.
     owner, service = native
@@ -1218,7 +1277,8 @@ def test_tags_containing_spaces_are_split_as_anki_stores_them(native):
 
     # Anki saves "a b" as two tags; U+3000 (ideographic space) separates tags too.
     call(service, 'tags.add', noteIds=ids, tags=['a b', 'C\u3000d'])
-    assert [tags(n) for n in range(3)] == [['a', 'b', 'C', 'd']] * 3
+    # Anki before 2.1.24 sorts stored tags case-sensitively; later releases ignore case.
+    assert [sorted(tags(n), key=str.lower) for n in range(3)] == [['a', 'b', 'C', 'd']] * 3
     assert call(service, 'tags.add', noteIds=ids[:1], tags=['B A']) == {
         'items': [{'index': 0, 'result': {'changed': False}}]}
     assert call(service, 'tags.remove', noteIds=ids[:1], tags=['a b', 'C\u3000d']) == {
