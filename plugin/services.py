@@ -729,9 +729,16 @@ class Services:
         answer = self.col.sched.build_answer(card=card, states=states, rating=native_rating)
         maximum = card.time_limit()
         answer.milliseconds_taken = min(elapsedMs, maximum)
+        previous_reviews = set(self.col.db.list('select id from revlog where cid=?', card.id))
         self.change(self.col.sched.answer_card(answer))
-        review_id = self.col.db.scalar('select max(id) from revlog where cid=?', card.id)
+        review_id = self.new_review_id(card.id, previous_reviews)
         return {'cardId': cardId, 'reviewId': str(review_id) if review_id else None, 'scheduling': self.state_record(self.card(cardId))}
+
+    def new_review_id(self, card_id, previous_reviews):
+        # Native and Python clocks can disagree on Windows, and imported history
+        # can contain later timestamps. The highest ID need not be this answer.
+        return next((id for id in self.col.db.list('select id from revlog where cid=?', card_id)
+                     if id not in previous_reviews), None)
 
     def scheduling_answerMany(self, answers):
         return self.many(answers, lambda data: self.scheduling_answer(**data))

@@ -506,6 +506,17 @@
     },
     {
       "source": "tests_api/test_runtime.py",
+      "case": "test_answer_returns_created_review_with_later_history",
+      "layer": "native-service",
+      "outcome": "success",
+      "v1": [
+        "scheduling.answer"
+      ],
+      "legacy": [],
+      "notes": "Real disposable collection; the returned review ID identifies the newly created native answer even when existing manual history has a later timestamp."
+    },
+    {
+      "source": "tests_api/test_runtime.py",
       "case": "test_scheduler_queue_preserves_native_order_without_consuming_cards",
       "layer": "native-service",
       "outcome": "success",

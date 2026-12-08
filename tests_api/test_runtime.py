@@ -133,6 +133,29 @@ def test_scheduler_queue_preserves_native_order_without_consuming_cards(native):
     assert service.col.db.scalar('select count() from revlog') == 0
 
 
+def test_answer_returns_created_review_with_later_history(native):
+    import time
+    owner, service = native
+    reason = service.runtime.capability_reason('scheduling.answer', service.col)
+    if reason:
+        pytest.skip(reason)
+    note = call(service, 'notes.create', noteType={'name': 'Basic'}, deck={'name': 'Default'},
+                fields={'Front': 'review identity'})
+    card_id = note['cardIds'][0]
+    call(service, 'scheduling.setDueDate', cardIds=[card_id], days='0')
+    # Imported history and clocks with different precision can put an existing
+    # manual entry after the answer's timestamp.
+    future_id = int(time.time() * 1000) + 60000
+    service.col.db.execute('update revlog set id=? where cid=?', future_id, int(card_id))
+    previous = set(service.col.db.list('select id from revlog where cid=?', int(card_id)))
+    assert previous == {future_id}
+    prediction = call(service, 'scheduling.predict', cardId=card_id)
+    result = call(service, 'scheduling.answer', cardId=card_id, stateToken=prediction['stateToken'], rating='easy')
+    added = set(service.col.db.list('select id from revlog where cid=?', int(card_id))) - previous
+    assert added == {int(result['reviewId'])}
+    assert service.col.db.scalar('select ease from revlog where id=?', int(result['reviewId'])) == 4
+
+
 def test_dispatcher_validation_and_notifications():
     invoked = []
     runtime = SimpleNamespace(invoke=lambda method, params: invoked.append(method) or completed({}))

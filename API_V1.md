@@ -1925,6 +1925,8 @@ Reject suspended/buried and filtered-preview cards. For the active GUI card use 
 Get `stateToken` from `scheduling.predict` for this card immediately before answering.
 The named rating selects Anki's corresponding native scheduling state; review
 history records `again`, `hard`, `good`, and `easy` as ease values 1, 2, 3, and 4.
+The returned `reviewId` identifies the history entry created by this answer,
+even when existing history has a later timestamp; it is null if no entry was created.
 
 **Parameters**
 
@@ -3937,6 +3939,8 @@ Answer the active card using reviewer-retained states and await actual completio
 **Scope:** collection. **Completion:** operation. **Undo:** `single`.
 
 Requires answer side and an offered rating. Success follows backend completion and UI notifications; reviewer hook veto returns vetoed.
+The completed result's `reviewId` identifies this answer's new history entry,
+including when existing history has a later timestamp.
 
 Use the current `stateToken` from `reviewer.get`; the example token is a placeholder.
 
@@ -4019,6 +4023,8 @@ Navigate the main window to a requested view.
 **Scope:** collection. **Completion:** operation. **Undo:** `none`.
 
 deck is required for deckOverview/review and prohibited for deckBrowser.
+Navigating to the current deck browser, or to review of the already selected deck,
+returns `{"changed":false}` and keeps the current page loaded.
 
 **Parameters**
 

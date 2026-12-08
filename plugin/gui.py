@@ -351,8 +351,9 @@ class Gui:
         card_id = str(reviewer.card.id)
         reviewer.state = 'transition'
         def work(service):
+            before = set(service.col.db.list('select id from revlog where cid=?', int(card_id)))
             service.change(service.col.sched.answer_card(answer))
-            latest = service.col.db.scalar('select max(id) from revlog where cid=?', int(card_id))
+            latest = service.new_review_id(int(card_id), before)
             return {'cardId': card_id, 'reviewId': str(latest) if latest else None,
                     'scheduling': service.scheduling_get(card_id)}
         def after(value):
@@ -369,16 +370,18 @@ class Gui:
     def answer_without_v3(self, reviewer, ease):
         """Answer through the reviewer, which runs hooks and the v1/v2 scheduler on the main thread."""
         card_id = reviewer.card.id
-        latest = 'select max(id) from revlog where cid=?'
-        before = self.mw.col.db.scalar(latest, card_id)
+        service = self.service()
+        before = set(self.mw.col.db.list('select id from revlog where cid=?', card_id))
         reviewer._answerCard(ease)
-        review = self.mw.col.db.scalar(latest, card_id)
-        if review == before:
+        review = service.new_review_id(card_id, before)
+        if review is None:
             raise ApiError('vetoed', 'Reviewer hook vetoed the answer.')
         return {'cardId': str(card_id), 'reviewId': str(review), 'scheduling': self.service().scheduling_get(str(card_id))}
 
     def application_navigate(self, view, deck=None):
         state = {'deckBrowser': 'deckBrowser', 'deckOverview': 'overview', 'review': 'review'}[view]
+        if not deck and state == self.mw.state:
+            return {'changed': False}
         if deck:
             value = self.service().resolve(deck, 'deck')
             if state == 'review' == self.mw.state and int(self.mw.col.decks.selected()) == int(value['id']):

@@ -66,10 +66,11 @@ def test_scalar_lists_ids_fields_tags_and_scheduling(admitted):
     assert invoke(admitted, 'areSuspended', cards=str(card)) == [False]
     assert invoke(admitted, 'setDueDate', cards=str(card), days=3) is True
     assert service.col.get_card(card).queue == 2
-    reviews = service.col.db.scalar('select count(*) from revlog where cid = ?', card)
+    reviews = set(service.col.db.list('select id from revlog where cid = ?', card))
     assert invoke(admitted, 'answerCards', answers={'cardId': str(card), 'ease': '4'}) == [True]
-    assert service.col.db.scalar('select count(*) from revlog where cid = ?', card) == reviews + 1
-    assert service.col.db.scalar('select ease from revlog where cid = ? order by id desc limit 1', card) == 4
+    added = set(service.col.db.list('select id from revlog where cid = ?', card)) - reviews
+    assert len(added) == 1
+    assert service.col.db.scalar('select ease from revlog where id = ?', added.pop()) == 4
     assert invoke(admitted, 'deleteNotes', notes=str(id)) is None
     assert service.col.note_count() == 1 and service.col.get_note(unrelated)['Front'] == 'unrelated'
     assert notifications and owner.window()._background_op_count == 0

@@ -23,12 +23,14 @@ if scenario == 'all':
     import subprocess
     failures = []
     for item in scenarios:
+        print('Running GUI scenario: ' + item, flush=True)
         try:
             code = subprocess.run([sys.executable, __file__, item], timeout=90).returncode
         except subprocess.TimeoutExpired:
             code = 1
             print('GUI scenario timed out: ' + item, flush=True)
         if code:
+            print('GUI scenario failed: %s (exit %d)' % (item, code), flush=True)
             failures.append(item)
     print('Failed scenarios: ' + ', '.join(failures) if failures else 'All GUI scenarios passed', flush=True)
     sys.exit(bool(failures))
@@ -37,9 +39,17 @@ if scenario not in scenarios:
 # Anki's IPC key is normally per user, not per profile. Set it before importing
 # aqt so tests never reuse a personal Anki instance or another test process.
 os.environ['ANKI_SINGLE_INSTANCE_KEY'] = 'anki-api-test-' + uuid.uuid4().hex
+# Disposable windows can be covered by other test windows. Keep Chromium work
+# running at normal speed so DOM-ready and import waits do not depend on focus.
+os.environ['QTWEBENGINE_CHROMIUM_FLAGS'] = (os.environ.get('QTWEBENGINE_CHROMIUM_FLAGS', '')
+    + ' --disable-renderer-backgrounding --disable-background-timer-throttling'
+    + ' --disable-backgrounding-occluded-windows')
 import inspect
 import anki.lang
 import aqt
+if hasattr(aqt.AnkiApp, 'KEY'):
+    # Older releases ignore ANKI_SINGLE_INSTANCE_KEY and use a class constant.
+    aqt.AnkiApp.KEY = os.environ['ANKI_SINGLE_INSTANCE_KEY']
 if hasattr(anki.lang, 'set_lang'):
     if len(inspect.signature(anki.lang.set_lang).parameters) == 1:
         anki.lang.set_lang('en')
@@ -105,6 +115,18 @@ def finish(code):
     except Exception:
         pass
     shutil.rmtree(base, ignore_errors=True)
+    if os.name == 'nt':
+        # os._exit still unloads DLLs on Windows. Some Qt WebEngine releases
+        # trigger a breakpoint there with live renderer threads, after all
+        # assertions have passed. Terminate only this disposable test process.
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel.TerminateProcess.restype = wintypes.BOOL
+        if not kernel.TerminateProcess(kernel.GetCurrentProcess(), code):
+            raise ctypes.WinError(ctypes.get_last_error())
     os._exit(code)
 
 
@@ -363,6 +385,10 @@ try:
             print('PASS save Add', draft['variant'], flush=True)
             if not hasattr(dialog.editor, 'note'):
                 wait_until(lambda: not any(result(owner.runtime.gui.javascript(dialog.editor, 'return getNoteInfo().fields;'))))
+                # Svelte's close endpoint looks up QApplication.activeWindow(),
+                # so programmatic cleanup must activate this Add dialog first.
+                dialog.activateWindow()
+                app.setActiveWindow(dialog)
             aqt.dialogs.closeAll(onsuccess=lambda: None)
             def add_closed():
                 from aqt.qt import QMessageBox
@@ -656,8 +682,15 @@ try:
                         result(native_javascript(browser.editor, 'return true;', ready=loaded.replace(
                             json.dumps(note['noteId']), json.dumps(other['noteId']))))
                     save_editor(browser.editor)
+                    destroyed = []
+                    if svelte:
+                        browser.destroyed.connect(lambda *args: destroyed.append(True))
                     aqt.dialogs.closeAll(onsuccess=lambda: None)
                     wait_until(aqt.dialogs.allClosed)
+                    if svelte:
+                        # The registry closes before Qt tears down the editor's
+                        # webview. Finish that teardown before the next startup.
+                        wait_until(lambda: bool(destroyed), description='Previous Browser native teardown')
                     print('PASS initial browser query before readiness and existing-editor save',
                           protocol, 'svelte=' + str(svelte), flush=True)
         finally:
@@ -767,8 +800,14 @@ try:
                 finally:
                     will_answer.remove(veto)
                 print('PASS reviewer veto', scheduler, flush=True)
+            # A later imported manual entry must not be mistaken for this answer.
+            future_id = int(time.time() * 1000) + 60000
+            active_card = aqt.mw.reviewer.card.id
+            aqt.mw.col.db.execute('insert into revlog (id,cid,usn,ease,ivl,lastIvl,factor,time,type) '
+                                 'values (?,?, -1,0,0,0,2500,0,4)', future_id, active_card)
             answered = call('reviewer.answer', stateToken=review['stateToken'], rating='good')
             assert answered['reviewId'] is not None, answered
+            assert int(answered['reviewId']) != future_id, answered
             # v1 learning cards offer Again, Good and Easy as buttons 1 to 3.
             good = [item['rating'] for item in review['answers']].index('good') + 1
             assert aqt.mw.col.db.scalar('select ease from revlog where id=?', int(answered['reviewId'])) == good
@@ -777,11 +816,14 @@ try:
             legacy_card = aqt.mw.reviewer.card.id
             assert old('guiShowAnswer')
             wait_until(lambda: aqt.mw.reviewer.state == 'answer')
+            previous_reviews = set(aqt.mw.col.db.list('select id from revlog where cid=?', legacy_card))
             assert old('guiAnswerCard', ease=3)
-            assert aqt.mw.col.db.scalar('select ease from revlog where cid=? order by id desc limit 1', legacy_card) == 3
+            added_reviews = set(aqt.mw.col.db.list('select id from revlog where cid=?', legacy_card)) - previous_reviews
+            assert len(added_reviews) == 1
+            assert aqt.mw.col.db.scalar('select ease from revlog where id=?', added_reviews.pop()) == 3
             assert old('guiDeckBrowser') is None
             assert aqt.mw.state == 'deckBrowser'
-            call('application.navigate', view='deckBrowser')
+            assert call('application.navigate', view='deckBrowser') == {'changed': False}
         # Emacs reviewers send each step once the previous reply arrives: anki.el reads the
         # card straight after guiDeckReview, anki-study.el snapshots it in a multi with {}
         # params and rates once guiShowAnswer replies, then reads the next card at once.

@@ -320,6 +320,10 @@ def prepare(cache, uv, version):
     executable = interpreter(environment)
     constraints = environment / 'anki-constraints.txt'
     pins = entry['constraints'] + entry['platformConstraints'].get(platform_key(), [])
+    if platform_key() == 'win32' and python == '3.8':
+        # The 2.1.39-2.1.49 bundle locks updated WinRT, but their aqt wheels
+        # still require the older Python 3.8 build explicitly.
+        pins = [pin.replace('winrt==1.0.21033.1', 'winrt==1.0.20239.1') for pin in pins]
     if python == '3.7':
         # Markdown 3.3 predates importlib-metadata 5's EntryPoints API, which pytest would pull in.
         pins.append('importlib-metadata<5')

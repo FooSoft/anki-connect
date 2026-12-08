@@ -701,9 +701,12 @@ def test_legacy_scheduling_metadata_and_reviews(native):
         old(native, 'setSpecificValueOfCard', card=card, keys=['due'], newValues=[42])
     assert caught.value.kind == 'compatibilityError' and service.col.get_card(card).due == due
     lapses = service.col.get_card(card).lapses
+    reviews = set(service.col.db.list('select id from revlog where cid=?', card))
     old(native, 'relearnCards', cards=[card])
     assert service.col.get_card(card).lapses == lapses + 1
-    assert service.col.db.scalar('select ease from revlog where cid=? order by id desc limit 1', card) == 1
+    added = set(service.col.db.list('select id from revlog where cid=?', card)) - reviews
+    assert len(added) == 1
+    assert service.col.db.scalar('select ease from revlog where id=?', added.pop()) == 1
     old(native, 'forgetCards', cards=[card])
     assert service.col.get_card(card).type == 0
     historical_id = int(time.time() * 1000) - 86400000
