@@ -283,6 +283,9 @@ def describe(release, releases, pypi_versions, fallback_lock):
         lock = tag_file(tag, 'pip/requirements.txt')
         # 2.1.24-2.1.35 have no runtime lockfile; use the earliest locked build's runtime.
         common = text_lock_pins([lock or fallback_lock], True) + pyqt5_pins(tag)
+        if python == '3.8':
+            # 2.1.41-2.1.49 lock a newer WinRT, but their aqt wheels still require this cp38 build.
+            common = [pin.replace('winrt==1.0.21033.1', 'winrt==1.0.20239.1') for pin in common]
         requirements = [f'anki=={version}', f'aqt=={version}']
         if version < Version('2.1.36'):
             # The Rust backend and WebEngine shipped separately; some wheels omit them.

@@ -376,7 +376,7 @@ class Gui:
         review = service.new_review_id(card_id, before)
         if review is None:
             raise ApiError('vetoed', 'Reviewer hook vetoed the answer.')
-        return {'cardId': str(card_id), 'reviewId': str(review), 'scheduling': self.service().scheduling_get(str(card_id))}
+        return {'cardId': str(card_id), 'reviewId': str(review), 'scheduling': service.scheduling_get(str(card_id))}
 
     def application_navigate(self, view, deck=None):
         state = {'deckBrowser': 'deckBrowser', 'deckOverview': 'overview', 'review': 'review'}[view]

@@ -41,9 +41,11 @@ if scenario not in scenarios:
 os.environ['ANKI_SINGLE_INSTANCE_KEY'] = 'anki-api-test-' + uuid.uuid4().hex
 # Disposable windows can be covered by other test windows. Keep Chromium work
 # running at normal speed so DOM-ready and import waits do not depend on focus.
-os.environ['QTWEBENGINE_CHROMIUM_FLAGS'] = (os.environ.get('QTWEBENGINE_CHROMIUM_FLAGS', '')
-    + ' --disable-renderer-backgrounding --disable-background-timer-throttling'
-    + ' --disable-backgrounding-occluded-windows')
+# Linux is excluded: Anki adds --disable-gpu for software rendering only when unset.
+if not sys.platform.startswith('linux'):
+    os.environ['QTWEBENGINE_CHROMIUM_FLAGS'] = (os.environ.get('QTWEBENGINE_CHROMIUM_FLAGS', '')
+        + ' --disable-renderer-backgrounding --disable-background-timer-throttling'
+        + ' --disable-backgrounding-occluded-windows')
 import inspect
 import anki.lang
 import aqt
@@ -837,11 +839,13 @@ try:
             snapshot = http(v6('multi', actions=[v6('guiReviewActive'), v6('guiCurrentCard')]))
             assert snapshot == {'result': [{'result': True, 'error': None}, {'result': current, 'error': None}], 'error': None}
             assert http(v6('guiShowAnswer')) == {'result': True, 'error': None}
+            previous_reviews = set(aqt.mw.col.db.list('select id from revlog where cid=?', current['cardId']))
             assert http(v6('guiAnswerCard', ease=current['buttons'][-1])) == {'result': True, 'error': None}
             following = http(v6('guiCurrentCard'))
             assert following['error'] is None and following['result']['cardId'] != current['cardId'], following
-            assert aqt.mw.col.db.scalar('select ease from revlog where cid=? order by id desc limit 1',
-                                        current['cardId']) == current['buttons'][-1]
+            added_reviews = set(aqt.mw.col.db.list('select id from revlog where cid=?', current['cardId'])) - previous_reviews
+            assert len(added_reviews) == 1
+            assert aqt.mw.col.db.scalar('select ease from revlog where id=?', added_reviews.pop()) == current['buttons'][-1]
             wait_until(idle)
             assert old('guiDeckBrowser') is None
             assert http(v6('guiCurrentCard')) == {'result': None, 'error': 'Gui review is not currently active.'}
