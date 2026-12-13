@@ -11,12 +11,11 @@ import base64
 import json
 
 from plugin.web import WebRequest
-from tests_api.test_runtime import admitted, native
 
 
 def send(admitted, payload):
     owner, _, drain, _, _ = admitted
-    pending = owner.server.handlerWrapper(WebRequest(b'POST', {
+    pending = owner.server.handle_request(WebRequest(b'POST', {
         b'content-type': b'application/x-www-form-urlencoded'}, json.dumps(payload).encode()))
     drain()
     raw = pending.value if hasattr(pending, 'value') else pending

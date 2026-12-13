@@ -29,31 +29,32 @@ class WebRequest:
 
 
 class WebClient:
+    """One nonblocking connection: buffers a request, hands it to the handler, then writes the reply."""
     def __init__(self, sock, handler):
         self.sock, self.handler = sock, handler
-        self.readBuff = bytearray()
-        self.writeBuff = b''
+        self.read_buffer = bytearray()
+        self.write_buffer = b''
         self.pending = False
         self.expected = None
         self.started = time.monotonic()
 
-    def advance(self, recvSize=65536):
+    def advance(self, recv_size=65536):
         if self.sock is None:
             return False
         if not self.pending and time.monotonic() - self.started > IDLE_TIMEOUT_SECONDS:
             self.close()
             return False
         # Windows select() rejects empty socket lists while accepted work waits.
-        if self.pending and not self.writeBuff:
+        if self.pending and not self.write_buffer:
             return True
-        rlist, wlist = select.select([self.sock] if not self.pending and not self.writeBuff else [], [self.sock] if self.writeBuff else [], [], 0)[:2]
+        rlist, wlist = select.select([self.sock] if not self.pending and not self.write_buffer else [], [self.sock] if self.write_buffer else [], [], 0)[:2]
         if rlist:
             try:
                 req = None
                 received = 0
                 while req is None and received < MAX_READ_PER_ADVANCE:
                     try:
-                        msg = self.sock.recv(recvSize)
+                        msg = self.sock.recv(recv_size)
                     except BlockingIOError:
                         if not received:
                             raise
@@ -63,12 +64,12 @@ class WebClient:
                         return False
                     received += len(msg)
                     self.started = time.monotonic()
-                    self.readBuff += msg
+                    self.read_buffer += msg
                     # Parse once the announced body is complete, not for every chunk.
-                    if self.expected is None or len(self.readBuff) >= self.expected:
-                        req, length = self.parseRequest(bytes(self.readBuff))
+                    if self.expected is None or len(self.read_buffer) >= self.expected:
+                        req, _ = self.parse_request(bytes(self.read_buffer))
                 if req is not None:
-                    self.readBuff = bytearray()
+                    self.read_buffer = bytearray()
                     self.expected = None
                     self.pending = True
                     try:
@@ -80,22 +81,22 @@ class WebClient:
                         self.pending = False
                         self.started = time.monotonic()
                         if self.sock is not None:
-                            self.writeBuff = source.value if not source.error else b'HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n'
+                            self.write_buffer = source.value if not source.error else b'HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n'
                     (reply if isinstance(reply, Deferred) else completed(reply)).then(finish)
             except BlockingIOError:
                 pass
             except (ValueError, UnicodeError):
-                self.writeBuff = b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n'
+                self.write_buffer = b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n'
             except OSError:
                 self.close()
                 return False
-        if wlist and self.writeBuff:
+        if wlist and self.write_buffer:
             try:
-                length = self.sock.send(self.writeBuff)
+                length = self.sock.send(self.write_buffer)
                 if length:
                     self.started = time.monotonic()
-                self.writeBuff = self.writeBuff[length:]
-                if not self.writeBuff:
+                self.write_buffer = self.write_buffer[length:]
+                if not self.write_buffer:
                     self.close()
                     return False
             except BlockingIOError:
@@ -109,9 +110,9 @@ class WebClient:
         if self.sock is not None:
             self.sock.close()
             self.sock = None
-        self.readBuff, self.writeBuff = bytearray(), b''
+        self.read_buffer, self.write_buffer = bytearray(), b''
 
-    def parseRequest(self, data):
+    def parse_request(self, data):
         parts = data.split(b'\r\n\r\n', 1)
         if len(parts[0]) > 65536:
             raise ValueError('Headers too large')
@@ -146,23 +147,24 @@ class WebClient:
 
 
 class WebServer:
+    """Nonblocking HTTP listener polled from a Qt timer; never blocks the main thread."""
     def __init__(self, handler, rpc_handler=None):
         self.handler, self.rpc_handler = handler, rpc_handler
         self.clients, self.sock = [], None
 
     def advance(self):
         if self.sock is not None:
-            self.acceptClients()
-            self.advanceClients()
+            self.accept_clients()
+            self.advance_clients()
 
-    def acceptClients(self):
+    def accept_clients(self):
         if not select.select([self.sock], [], [], 0)[0]:
             return
         sock = self.sock.accept()[0]
         sock.setblocking(False)
-        self.clients.append(WebClient(sock, self.handlerWrapper))
+        self.clients.append(WebClient(sock, self.handle_request))
 
-    def advanceClients(self):
+    def advance_clients(self):
         self.clients = [client for client in self.clients if client.advance()]
 
     def listen(self):
@@ -173,15 +175,16 @@ class WebServer:
         self.sock.bind((util.setting('webBindAddress'), util.setting('webBindPort')))
         self.sock.listen(util.setting('webBacklog'))
 
-    def handlerWrapper(self, req):
-        allowed, origin = self.allowOrigin(req)
+    def handle_request(self, req):
+        """Route a parsed request to the legacy or v1 handler, applying CORS and permission checks."""
+        allowed, origin = self.allow_origin(req)
         def response(value, status='200 OK', empty=False):
             body = b'' if empty else json.dumps(value, allow_nan=False).encode('utf-8')
-            headers = self.buildHeaders(origin, body)
+            headers = self.build_headers(origin, body)
             headers[0][0] = 'HTTP/1.1 ' + status
             if req.method == b'OPTIONS' and req.headers.get(b'access-control-request-private-network') == b'true':
                 headers.append(['Access-Control-Allow-Private-Network', 'true'])
-            return self.buildResponse(headers, body)
+            return self.build_response(headers, body)
         if req.method == b'OPTIONS':
             # Preflight has no JSON body, so it cannot identify permission discovery.
             # Let browsers send the POST; origin admission below still protects actions.
@@ -232,7 +235,7 @@ class WebServer:
         value = self.handler(params)
         return value.map(response) if isinstance(value, Deferred) else response(value)
 
-    def allowOrigin(self, req):
+    def allow_origin(self, req):
         origins = list(util.setting('webCorsOriginList'))
         deprecated = util.setting('webCorsOrigin')
         if deprecated:
@@ -247,14 +250,14 @@ class WebServer:
             allowed = True
         return allowed, origin if allowed and origin else 'http://localhost'
 
-    def buildHeaders(self, corsOrigin, body):
+    def build_headers(self, corsOrigin, body):
         return [['HTTP/1.1 200 OK', None], ['Content-Type', 'application/json'],
                 ['Access-Control-Allow-Origin', corsOrigin], ['Vary', 'Origin'],
                 ['Access-Control-Allow-Headers', 'Content-Type, Authorization, *'],
                 ['Access-Control-Allow-Methods', 'POST, OPTIONS'], ['Connection', 'close'],
                 ['Content-Length', str(len(body))]]
 
-    def buildResponse(self, headers, body):
+    def build_response(self, headers, body):
         return ''.join(key + (': ' + value if value is not None else '') + '\r\n' for key, value in headers).encode() + b'\r\n' + body
 
     def close(self):

@@ -1,66 +1,12 @@
-import functools
 from pathlib import Path
-import tempfile
 from types import SimpleNamespace
 import pytest
-try:
-    from anki.collection import Collection
-except ImportError:  # Anki before 2.1.28 opens collections through anki.storage.
-    from anki.storage import Collection
 from plugin import AnkiConnect, compat
 from plugin.contract import SCHEMA
-from plugin.schema import validator as schema_validator
-from plugin.protocol import Dispatcher, ApiError, Operations, completed
+from plugin.protocol import Dispatcher, ApiError, Deferred, Operations, completed
 from plugin.services import Services, structure_name_key
 from plugin.legacy import Legacy
-
-
-@pytest.fixture
-def native(tmp_path):
-    import inspect
-    import anki.lang
-    # Before 2.1.22 it was named setLang.
-    set_lang = getattr(anki.lang, 'set_lang', None) or anki.lang.setLang
-    # Anki 2.1.44 and earlier also require a locale folder.
-    set_lang('en', *([''] if 'locale_dir' in inspect.signature(set_lang).parameters else []))
-    col = Collection(str(tmp_path / 'collection.anki2'))
-    if hasattr(col, 'set_v3_scheduler') and not col.v3_scheduler():
-        # 2.1.45-2.1.65 create v2 collections; the scheduling API requires v3.
-        col.set_v3_scheduler(True)
-    owner = AnkiConnect()
-    runtime = owner.runtime
-    runtime._collection, runtime._session, runtime.profile_name = col, 'test-session', 'test'
-    runtime.active_reviewer_card = None
-    service = Services(runtime, col, 'test-session')
-    try:
-        yield owner, service
-    finally:
-        col.close()
-
-
-@functools.lru_cache(maxsize=None)
-def native_media_name(name):
-    """The name this Anki release gives a new media file, probed in a scratch collection."""
-    with tempfile.TemporaryDirectory() as folder:
-        col = Collection(str(Path(folder) / 'collection.anki2'))
-        try:
-            return col.media.write_data(name, b'probe')
-        finally:
-            col.close()
-
-
-def call(service, method, **params):
-    dispatcher = Dispatcher(service.runtime)
-    reason = service.runtime.capability_reason(method, service.col)
-    if reason:
-        pytest.skip(method + ' is unavailable on this Anki release: ' + reason)
-    value = service.execute(method, dispatcher.params(method, params))
-    validator = schema_validator({**SCHEMA, 'oneOf': [SCHEMA['x-methods'][method].get('operationResult', SCHEMA['x-methods'][method]['result'])]})
-    errors = list(validator.iter_errors(value))
-    if errors:
-        leaves = errors[0].context or errors
-        pytest.fail('; '.join(str(list(error.path)) + ': ' + error.message for error in leaves))
-    return value
+from tests_api.helpers import call
 
 
 def test_native_collection_round_trip(native):
@@ -171,7 +117,7 @@ def test_bulk_atomic_validation_and_media_ownership(native, tmp_path, monkeypatc
     owner, service = native
     legacy = Legacy(owner, service)
     legacy.call('createDeck', {'deck': 'Test'})
-    existing = service.store_bytes('existing.txt', b'original', 'replace')
+    service.store_bytes('existing.txt', b'original', 'replace')
     service.store_bytes('unrelated.txt', b'keep')
     source = {'modelName': 'Basic', 'deckName': 'Test', 'fields': {'Front': 'a', 'Back': 'b'},
               'audio': [{'filename': 'existing.txt', 'data': 'aW5jb21pbmc=', 'fields': ['Back']}]}
@@ -311,18 +257,18 @@ def test_http_request_parsing_and_deprecated_cors_setting(monkeypatch):
     before = list(util.DEFAULT_CONFIG['webCorsOriginList'])
     monkeypatch.setitem(util.DEFAULT_CONFIG, 'webCorsOrigin', 'https://old.example')
     req = WebRequest(b'POST', {b'origin': b'https://old.example'}, b'')
-    assert server.allowOrigin(req) == (True, 'https://old.example')
+    assert server.allow_origin(req) == (True, 'https://old.example')
     assert before == util.DEFAULT_CONFIG['webCorsOriginList']
     client = WebClient(None, None)
     partial = b'POST /api/v1 HTTP/1.1\r\nContent-Length: 5\r\n\r\n{}'
-    assert client.parseRequest(partial) == (None, 0)
-    parsed, _ = client.parseRequest(partial + b'   ')
+    assert client.parse_request(partial) == (None, 0)
+    parsed, _ = client.parse_request(partial + b'   ')
     assert parsed.path == b'/api/v1'
     repeated = b'POST / HTTP/1.1\r\nAccept: */*\r\nAccept: application/json\r\nContent-Length: 2\r\n\r\n{}'
-    assert client.parseRequest(repeated)[0].headers[b'accept'] == b'application/json'
+    assert client.parse_request(repeated)[0].headers[b'accept'] == b'application/json'
     for header in (b'Content-Length: 2', b'Origin: https://unknown.example'):
         with pytest.raises(ValueError):
-            client.parseRequest(b'POST / HTTP/1.1\r\n' + header + b'\r\n' + header + b'\r\n\r\n{}')
+            client.parse_request(b'POST / HTTP/1.1\r\n' + header + b'\r\n' + header + b'\r\n\r\n{}')
 
 
 def test_conversion_preserves_cards_and_native_undo(native):
@@ -415,46 +361,6 @@ def test_packages_native_export_import(native, tmp_path):
     assert [service.col.get_note(id)['Front'] for id in service.col.find_notes('')] == ['package']
 
 
-@pytest.fixture
-def admitted(native, monkeypatch):
-    import aqt
-    import concurrent.futures
-    from plugin import util
-    owner, service = native
-    work_queue, timers, notifications = [], [], []
-    mw = SimpleNamespace(col=service.col, pm=SimpleNamespace(name='test'), reviewer=None, state='deckBrowser',
-                         _background_op_count=0, addonManager=SimpleNamespace(getConfig=lambda module: util.DEFAULT_CONFIG))
-    def increase(): mw._background_op_count += 1
-    def decrease(): mw._background_op_count -= 1
-    mw._increase_background_ops, mw._decrease_background_ops = increase, decrease
-    def background(task, on_done, **kwargs):
-        def run():
-            future = concurrent.futures.Future()
-            try: future.set_result(task())
-            except Exception as error: future.set_exception(error)
-            on_done(future)
-        work_queue.append(run)
-    mw.taskman = SimpleNamespace(run_in_background=background, run_on_main=work_queue.append)
-    mw.reset = lambda: notifications.append('reset')
-    monkeypatch.setattr(aqt, 'mw', mw)
-    # Releases before 2.1.66 have no on_op_finished; compat uses the patched one when present.
-    finished = lambda mw, change, initiator=None: notifications.append(change)
-    try:
-        import aqt.operations
-        monkeypatch.setattr(aqt.operations, 'on_op_finished', finished, raising=False)
-    except ImportError:
-        # Anki 2.1.44 and earlier have no operations module.
-        monkeypatch.setattr(compat, 'on_op_finished', finished)
-    owner.runtime.schedule = timers.append
-    owner.runtime.schedule_later = timers.append
-    owner.runtime.operations.schedule = timers.append
-    owner.runtime.session
-    def drain():
-        while timers or work_queue:
-            (work_queue if work_queue else timers).pop(0)()
-    return owner, service, drain, work_queue, notifications
-
-
 def test_http_multi_observes_completed_native_writes(admitted):
     owner, service, drain, work, notifications = admitted
     pending = owner.handler_async({'action': 'multi', 'version': 6, 'params': {'actions': [
@@ -510,7 +416,7 @@ def test_recoverable_media_journal_and_owned_rollback(native):
     transaction = MediaTransaction(service)
     transaction.install('owned.txt', b'new')
     transaction.install('new.txt', b'new file')
-    MediaTransaction._active.discard(transaction.path)
+    transaction.release()
     MediaTransaction.recover(service)
     directory = Path(service.col.media.dir())
     assert (directory / 'owned.txt').read_bytes() == b'original'
@@ -519,7 +425,7 @@ def test_recoverable_media_journal_and_owned_rollback(native):
     conflicted = MediaTransaction(service)
     conflicted.install('owned.txt', b'new')
     (directory / 'owned.txt').write_bytes(b'external change')
-    MediaTransaction._active.discard(conflicted.path)
+    conflicted.release()
     failures = MediaTransaction.recover(service)
     assert [failure['filename'] for failure in failures] == ['owned.txt']
     assert (directory / 'owned.txt').read_bytes() == b'external change'
@@ -654,7 +560,7 @@ def test_unload_hook_invalidates_same_collection_identity(admitted):
     owner, service, drain, work, notifications = admitted
     runtime = owner.runtime
     runtime.register_hooks()
-    previous = runtime.session
+    previous = runtime.current_session()
     runtime.tokens['old'] = None
     runtime.cursors['old'] = None
     history.note_ids.append(123)
@@ -665,7 +571,7 @@ def test_unload_hook_invalidates_same_collection_identity(admitted):
             temporary(service.col)
         else:
             profile_will_close()
-        assert runtime.session != previous
+        assert runtime.current_session() != previous
         assert not runtime.tokens and not runtime.cursors
         assert not history.note_ids or not compat.editor_dialog_available()
     finally:
@@ -694,10 +600,13 @@ def test_bundled_contract_and_adapters_match_source():
     import json
     from plugin.contract import LEGACY_TARGETS
     from plugin.gui import Gui
+    from plugin.legacy import HANDLERS
     from plugin.runtime import GUI_METHODS
     root = Path(__file__).resolve().parents[1]
     assert SCHEMA == json.loads((root / 'api-v1.schema.json').read_text(encoding='utf-8'))
     assert set(LEGACY_TARGETS) == set(AnkiConnect().legacy_actions())
+    # AnkiConnect runs multi itself; Legacy handles every other declared action.
+    assert set(HANDLERS) == set(AnkiConnect().legacy_actions()) - {'multi'}
     for targets in LEGACY_TARGETS.values():
         assert all(target in SCHEMA['x-methods'] for target in targets)
     specials = {'api.describe', 'api.execute', 'access.requestPermission', 'operations.get', 'operations.cancel', 'media.store'}
@@ -740,6 +649,17 @@ def test_operation_rejects_invalid_terminal_result():
     assert record['state'] == 'failed'
     assert record['error']['data']['type'] == 'internalError'
     assert 'result' not in record
+
+
+def test_deferred_runs_every_callback_when_one_fails():
+    pending = Deferred()
+    seen = []
+    def broken(source):
+        raise RuntimeError('callback bug')
+    pending.then(broken).then(lambda source: seen.append(source.value))
+    with pytest.raises(RuntimeError, match='callback bug'):
+        pending.resolve('reply')
+    assert seen == ['reply']
 
 
 def test_missing_addon_configuration_uses_shipped_defaults(admitted, monkeypatch):

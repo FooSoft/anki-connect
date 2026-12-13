@@ -204,7 +204,7 @@ def old(action, *, http_v2=False, **params):
         if http_v2:
             import json
             from plugin.web import WebRequest
-            raw = result(owner.server.handlerWrapper(WebRequest(b'POST', {}, json.dumps(request).encode())))
+            raw = result(owner.server.handle_request(WebRequest(b'POST', {}, json.dumps(request).encode())))
             # Yomitan parses every version-2 response as JSON, including null.
             value = json.loads(raw.split(b'\r\n\r\n', 1)[1])
             reply = value if isinstance(value, dict) and 'error' in value else {'result': value, 'error': None}
@@ -240,7 +240,7 @@ def emacs_http():
     from plugin import util
     setting = util.setting
     util.setting = lambda name: 0 if name == 'webBindPort' else setting(name)
-    owner.startWebServer()
+    owner.start_web_server()
     port = owner.server.sock.getsockname()[1]
     def send(request):
         replies = []
@@ -638,7 +638,7 @@ try:
                         handle = value['result']['operationId']
                         pending = owner.runtime.operations.completions[handle]
                     else:
-                        reply = owner.server.handlerWrapper(WebRequest(b'POST', {}, json.dumps({
+                        reply = owner.server.handle_request(WebRequest(b'POST', {}, json.dumps({
                             'action': 'guiBrowse', 'version': 2 if protocol == 'legacy-v2' else 6,
                             'params': {'query': query}}).encode()))
                         pending = reply
@@ -963,7 +963,7 @@ try:
             origin = 'https://permission-' + protocol + '.example'
             body = ({'jsonrpc': '2.0', 'id': 1, 'method': 'access.requestPermission', 'params': {}}
                     if protocol == 'v1' else {'action': 'requestPermission', 'version': 6})
-            reply = owner.server.handlerWrapper(WebRequest(b'POST', {b'origin': origin.encode()},
+            reply = owner.server.handle_request(WebRequest(b'POST', {b'origin': origin.encode()},
                                                          json.dumps(body).encode(),
                                                          b'/api/v1' if protocol == 'v1' else b'/'))
             assert isinstance(reply, Deferred) and not reply.done
@@ -1008,7 +1008,7 @@ try:
                     checks.append((getattr(owner_object, name), args, {}))
             for function, args, kwargs in checks:
                 inspect.signature(function).bind(*args, **kwargs)
-        old_session = owner.runtime.session
+        old_session = owner.runtime.current_session()
         assert 'User 1' in [profile['name'] for profile in call('profiles.list')]
         assert call('profiles.getActive')['name'] == 'User 1'
         expected_sync = 'authenticationRequired' if supports('sync authentication', 'collection.sync') else 'unsupportedCapability'
@@ -1052,11 +1052,11 @@ try:
         except Exception as error:
             assert getattr(error, 'kind', None) == 'cancelled', error
         utils.askUser = lambda *args, **kwargs: True
-        previous = owner.runtime.session
+        previous = owner.runtime.current_session()
         try:
             completed = call('application.importFile', path=str(package))
             assert completed == {'completed': True}, completed
-            assert owner.runtime.session != previous
+            assert owner.runtime.current_session() != previous
             assert call('notes.get', id=note['noteId'])['fields']['Front'] == 'GUI question'
         finally:
             utils.askUser = original_ask
@@ -1073,7 +1073,7 @@ try:
         setting = util.setting
         overrides = {'webBindPort': 0, 'webCorsOriginList': ['http://localhost', 'app://obsidian.md']}
         util.setting = lambda name: overrides[name] if name in overrides else setting(name)
-        owner.startWebServer()
+        owner.start_web_server()
         port = owner.server.sock.getsockname()[1]
         def exchange(payload):
             replies = []
@@ -1138,7 +1138,7 @@ try:
         from tests_api.test_lunatranslator import exercise_luna
         setting = util.setting
         util.setting = lambda name: 0 if name == 'webBindPort' else setting(name)
-        owner.startWebServer()
+        owner.start_web_server()
         port = owner.server.sock.getsockname()[1]
         def exchange(action, params, method='GET'):
             replies = []
@@ -1193,7 +1193,7 @@ try:
         from plugin import util
         setting = util.setting
         util.setting = lambda name: 0 if name == 'webBindPort' else setting(name)
-        owner.startWebServer()
+        owner.start_web_server()
         port = owner.server.sock.getsockname()[1]
         replies = []
         def request_exit():

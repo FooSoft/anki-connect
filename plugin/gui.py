@@ -120,7 +120,7 @@ class Gui:
         key = next((key for key, value in self.editors.items() if value[0] is dialog), None)
         if key is None:
             key = uuid.uuid4().hex
-            self.editors[key] = (dialog, kind, self.runtime.session)
+            self.editors[key] = (dialog, kind, self.runtime.current_session())
         return key
 
     def javascript(self, editor, code, ready=None):
@@ -128,9 +128,9 @@ class Gui:
         from aqt.qt import QTimer
         result = Deferred()
         key = '__ankiConnect_' + uuid.uuid4().hex
-        session = self.runtime.session
+        session = self.runtime.current_session()
         started = time.monotonic()
-        launched = [False]
+        launched = False
         ready = ready or 'typeof getNoteInfo === "function" && typeof loadNote === "function"'
         # Chromium 69 of Anki 2.1.15 lacks globalThis and the ?? operator.
         slot = 'window[' + json.dumps(key) + ']'
@@ -138,16 +138,17 @@ class Gui:
         def poll():
             if result.done:
                 return
-            if self.runtime.session != session:
+            if self.runtime.current_session() != session:
                 result.resolve(error=ApiError('staleSession', 'Editor session changed.'))
                 return
             if time.monotonic() - started > 15:
                 result.resolve(error=ApiError('ioError', 'Editor did not respond.'))
                 return
             def checked(value):
-                if not launched[0]:
+                nonlocal launched
+                if not launched:
                     if value:
-                        launched[0] = True
+                        launched = True
                         editor.web.eval(script)
                     QTimer.singleShot(20, poll)
                 elif value is None:
@@ -158,9 +159,9 @@ class Gui:
                     editor.web.eval('delete ' + slot + ';')
                     result.resolve(value.get('value'))
             try:
-                probe = ready if not launched[0] else '(' + slot + ' === undefined ? null : ' + slot + ')'
+                probe = ready if not launched else '(' + slot + ' === undefined ? null : ' + slot + ')'
                 editor.web.evalWithCallback(probe, checked)
-            except RuntimeError as error:
+            except RuntimeError:
                 result.resolve(error=ApiError('notFound', 'Editor closed.'))
         poll()
         return result
@@ -174,7 +175,7 @@ class Gui:
                     'noteId': str(value['id']) if value['id'] and str(value['id']) != '0' and kind != 'add' else None,
                     'noteType': self.service().summary(model), 'deck': self.service().summary(deck) if deck else None,
                     'fields': fields, 'tags': value['tags'], 'dirty': any(fields.values()) or bool(value['tags']),
-                    'session': self.runtime.session}
+                    'session': self.runtime.current_session()}
         ready = '(() => { try { return !!getNoteInfo().mid' + (" && !!document.querySelector('.deck-chooser .chooser-button')?.textContent?.trim()" if kind == 'add' else '') + '; } catch { return false; } })()'
         return self.javascript(dialog.editor, "document.activeElement?.blur(); await saveNow(); const info = getNoteInfo(); return {...info, tags: [...document.querySelectorAll('.tag-editor [data-addon-tag]')].map(element => element.dataset.addonTag).filter(Boolean), deck: document.querySelector('.deck-chooser .chooser-button')?.textContent?.trim() ?? null};", ready=ready).map(projected)
 
@@ -192,7 +193,7 @@ class Gui:
                 'noteId': None if draft else str(note.id), 'noteType': service.summary(note.note_type()),
                 'deck': service.summary(service.resolve({'id': str(deck_id)}, 'deck')) if deck_id else None,
                 'fields': dict(note.items()), 'tags': list(note.tags), 'dirty': bool(any(note.fields)) if draft else False,
-                'session': self.runtime.session}
+                'session': self.runtime.current_session()}
 
     def editors_openNote(self, noteId):
         from .edit import Edit
@@ -234,7 +235,7 @@ class Gui:
 
     def editors_updateDraft(self, editorId, patch, mode='replace'):
         entry = self.editors.get(editorId)
-        if not entry or entry[2] != self.runtime.session:
+        if not entry or entry[2] != self.runtime.current_session():
             raise ApiError('notFound', 'Editor not found in this session.')
         dialog, kind, _ = entry
         if kind != 'add' or dialog is not self.add_dialog():
@@ -400,7 +401,7 @@ class Gui:
         from aqt.qt import QFileDialog, QTimer, Qt
         from aqt.import_export.import_dialog import ImportDialog, AnkiPackageArgs, CsvArgs, JsonFileArgs
         from aqt.import_export.importing import ColpkgImporter
-        session = self.runtime.session
+        session = self.runtime.current_session()
         state = self.operation_state()
         if path is None:
             state('waitingForUser')
@@ -433,7 +434,7 @@ class Gui:
             result.resolve(value, error)
         dialog_closed = []
         def import_done():
-            if not (result.done or dialog_closed) and self.runtime.session == session:
+            if not (result.done or dialog_closed) and self.runtime.current_session() == session:
                 QTimer.singleShot(0, lambda: finish({'completed': True}))
         unwatch = compat.watch_import_done(self.mw, import_done)
         def closed(code):
@@ -452,7 +453,7 @@ class Gui:
             if result.done or dialog_closed:
                 return
             state('running' if compat.background_op_count(self.mw) else 'waitingForUser')
-            if self.runtime.session != session:
+            if self.runtime.current_session() != session:
                 finish(error=ApiError('staleSession', 'Collection changed during import.'))
                 return
             if dialog.windowModality() == Qt.WindowModality.NonModal:

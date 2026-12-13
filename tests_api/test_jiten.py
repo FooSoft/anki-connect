@@ -9,7 +9,7 @@ from plugin.services import Services
 from plugin.legacy import Legacy
 from plugin import compat
 from tests_api.test_gsm import exchange
-from tests_api.test_runtime import admitted, call, native
+from tests_api.helpers import call
 
 
 JITEN_FIELDS = ['cardId', 'due', 'queue', 'type', 'interval', 'factor', 'reps',

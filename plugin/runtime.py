@@ -72,6 +72,11 @@ def clear_editor_history():
 
 
 class Runtime:
+    """Admits v1 requests on Qt's main thread and runs collection work on Anki's task manager.
+
+    A session ID identifies one loaded collection; requests that name an older
+    session fail with staleSession instead of touching a different collection.
+    """
     def __init__(self, owner, schedule=None):
         from aqt.qt import QTimer
         self.owner = owner
@@ -96,8 +101,8 @@ class Runtime:
     def mw(self):
         return aqt.mw
 
-    @property
-    def session(self):
+    def current_session(self):
+        """The active collection's session ID, starting a new session when the collection changed."""
         col = self.mw.col if self.mw else None
         if col is not self._collection:
             self.clear_session_state()
@@ -127,7 +132,8 @@ class Runtime:
         return Services(self, *self.capture())
 
     def capture(self, expected=None):
-        session = self.session
+        """Return the loaded collection and its session, requiring ``expected`` when given."""
+        session = self.current_session()
         if session is None:
             raise ApiError('collectionUnavailable', 'Collection is not available.')
         if expected is not None and expected != session:
@@ -179,10 +185,12 @@ class Runtime:
             self.cursors[next_cursor] = {**state, 'offset': next_offset}
         else:
             next_cursor = None
-        if method in ('notes.search', 'notes.findEmpty'):
-            selected = [id for id in selected if self._collection.db.scalar('select 1 from notes where id=?', id)]
-        elif method == 'cards.search':
-            selected = [id for id in selected if self._collection.db.scalar('select 1 from cards where id=?', id)]
+        # Snapshots outlive deletions; drop IDs whose rows no longer exist.
+        table = 'notes' if method in ('notes.search', 'notes.findEmpty') else 'cards' if method == 'cards.search' else None
+        if table and selected:
+            existing = set(self._collection.db.list('select id from {} where id in ({})'.format(
+                table, ','.join(str(int(id)) for id in selected))))
+            selected = [id for id in selected if id in existing]
         return {'ids': [str(id) for id in selected], 'nextCursor': next_cursor}
 
     def capability_reason(self, method, col=None):
@@ -232,23 +240,8 @@ class Runtime:
             self.full_reset_required = False
             self.mw.reset()
 
-    def direct(self, method, params):
-        meta = SCHEMA['x-methods'][method]
-        if method in GUI_METHODS:
-            if meta['scope'] == 'collection':
-                self.capture(params.get('session'))
-            return self.gui.execute(method, params)
-        service = self.service()
-        if self.lifecycle_active:
-            raise ApiError('busy', LIFECYCLE_BUSY)
-        if meta['effect'] in ('write', 'advancedWrite'):
-            self.gui.guard(method, params)
-        try:
-            return service.execute(method, params)
-        finally:
-            self.finish_changes(service)
-
     def background(self, work, expected=None, after=None, initiator=None):
+        """Run ``work(service)`` on Anki's task manager and return a Deferred settled on the main thread."""
         col, session = self.capture(expected)
         service = Services(self, col, session)
         result = Deferred()
@@ -282,6 +275,7 @@ class Runtime:
         return result
 
     def invoke(self, method, params):
+        """Admit a validated v1 call and return a Deferred for its result."""
         self.require_capability(method)
         if method == 'api.describe':
             return completed(self.describe())
@@ -290,7 +284,7 @@ class Runtime:
         if method == 'operations.cancel':
             return completed(self.operations.cancel(params['operationId']))
         if method == 'api.execute':
-            session = self.session
+            session = self.current_session()
             for command in params['commands']:
                 if command['method'] in ('api.execute', 'application.exit', 'profiles.switch'):
                     raise ApiError('invalidParams', 'This command is not allowed inside api.execute.')
@@ -302,12 +296,13 @@ class Runtime:
         if meta['scope'] == 'collection':
             _, session = self.capture(params.get('session'))
         else:
-            session = self.session
+            session = self.current_session()
         if meta['effect'] in ('write', 'advancedWrite'):
             self.gui.guard(method, params)
         if method in GUI_METHODS and meta['scope'] == 'collection' and compat.background_op_count(self.mw):
             raise ApiError('busy', OPERATION_BUSY)
         def start(key=None):
+            # Operations start on a later tick, so admission guards are checked again here.
             self.require_capability(method)
             if self.lifecycle_active and (meta['scope'] == 'collection' or meta['effect'] == 'lifecycle'):
                 raise ApiError('busy', LIFECYCLE_BUSY)
@@ -337,12 +332,15 @@ class Runtime:
     def execute_commands(self, commands, session, operation_id=None):
         result = Deferred()
         items = []
-        cancelled = [False]
+        cancelled = False
+        def cancel():
+            nonlocal cancelled
+            cancelled = True
         if operation_id:
-            self.operations.cancellations[operation_id] = lambda: cancelled.__setitem__(0, True)
+            self.operations.cancellations[operation_id] = cancel
             self.operations.records[operation_id]['cancellable'] = True
         def step(index):
-            if cancelled[0]:
+            if cancelled:
                 result.resolve(error=ApiError('cancelled', 'Sequence cancelled between commands.', {'items': items}))
                 return
             if index == len(commands):

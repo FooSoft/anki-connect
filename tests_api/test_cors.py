@@ -33,7 +33,7 @@ def test_preflight_explicitly_allows_authorization(cors_settings, path, wildcard
     calls = []
     server = WebServer(lambda request: calls.append(request),
                        lambda request, context: calls.append(request))
-    status, headers, body = response_parts(server.handlerWrapper(WebRequest(b'OPTIONS', {
+    status, headers, body = response_parts(server.handle_request(WebRequest(b'OPTIONS', {
         b'origin': b'http://localhost', b'access-control-request-method': b'POST',
         b'access-control-request-headers': b'authorization,content-type',
     }, b'', path)))
@@ -56,7 +56,7 @@ def test_new_origin_preflights_and_awaits_permission(cors_settings, path, permis
         calls.append((request, context))
         return decision
     server = WebServer(dispatch, dispatch)
-    status, headers, body = response_parts(server.handlerWrapper(WebRequest(b'OPTIONS', {
+    status, headers, body = response_parts(server.handle_request(WebRequest(b'OPTIONS', {
         b'origin': origin, b'access-control-request-method': b'POST',
         b'access-control-request-headers': b'content-type',
         b'access-control-request-private-network': b'true',
@@ -68,7 +68,7 @@ def test_new_origin_preflights_and_awaits_permission(cors_settings, path, permis
     request = ({'jsonrpc': '2.0', 'id': 1, 'method': 'access.requestPermission'}
                if path == b'/api/v1' else {'action': 'requestPermission', 'version': 6,
                    'params': {'origin': 'https://spoofed.example', 'allowed': True}})
-    pending = server.handlerWrapper(WebRequest(b'POST', {
+    pending = server.handle_request(WebRequest(b'POST', {
         b'origin': origin, b'content-type': b'application/json',
     }, json.dumps(request).encode(), path))
     assert not pending.done
@@ -83,7 +83,7 @@ def test_new_origin_preflights_and_awaits_permission(cors_settings, path, permis
     assert headers[b'Access-Control-Allow-Origin'] == origin
     assert json.loads(body) == {'permission': permission}
     assert b'secret' not in body
-    assert server.allowOrigin(WebRequest(b'POST', {b'origin': origin}, b''))[0] == (permission == 'granted')
+    assert server.allow_origin(WebRequest(b'POST', {b'origin': origin}, b''))[0] == (permission == 'granted')
 
 
 def test_preflight_does_not_bypass_origin_or_api_key(cors_settings):
@@ -94,19 +94,19 @@ def test_preflight_does_not_bypass_origin_or_api_key(cors_settings):
         request = ({'jsonrpc': '2.0', 'id': 1, 'method': 'collection.get'}
                    if path == b'/api/v1' else {'action': 'version', 'version': 6, 'key': 'secret'})
         headers = {b'origin': b'https://unknown.example', b'authorization': b'Bearer secret'}
-        response_parts(server.handlerWrapper(WebRequest(b'OPTIONS', headers, b'', path)))
-        status, _, body = response_parts(server.handlerWrapper(WebRequest(
+        response_parts(server.handle_request(WebRequest(b'OPTIONS', headers, b'', path)))
+        status, _, body = response_parts(server.handle_request(WebRequest(
             b'POST', headers, json.dumps(request).encode(), path)))
         assert status == b'HTTP/1.1 403 Forbidden' and body == b''
         assert calls == []
     headers = {b'origin': b'http://localhost'}
     request = b'{"jsonrpc":"2.0","id":1,"method":"collection.get"}'
-    response_parts(server.handlerWrapper(WebRequest(b'OPTIONS', headers, b'', b'/api/v1')))
-    status, _, body = response_parts(server.handlerWrapper(WebRequest(b'POST', headers, request, b'/api/v1')))
+    response_parts(server.handle_request(WebRequest(b'OPTIONS', headers, b'', b'/api/v1')))
+    status, _, body = response_parts(server.handle_request(WebRequest(b'POST', headers, request, b'/api/v1')))
     assert status == b'HTTP/1.1 401 Unauthorized' and body == b''
     assert calls == []
     headers[b'authorization'] = b'Bearer secret'
-    status, _, body = response_parts(server.handlerWrapper(WebRequest(b'POST', headers, request, b'/api/v1')))
+    status, _, body = response_parts(server.handle_request(WebRequest(b'POST', headers, request, b'/api/v1')))
     assert status == b'HTTP/1.1 204 No Content' and body == b''
     assert len(calls) == 1
 
@@ -117,7 +117,7 @@ def test_legacy_accepts_any_non_rpc_path(cors_settings, path):
     server = WebServer(lambda request: calls.append(request) or 6,
                        lambda request, context: pytest.fail('JSON-RPC handler used'))
     request = json.dumps({'action': 'version', 'version': 6, 'key': 'secret'}).encode()
-    status, _, body = response_parts(server.handlerWrapper(WebRequest(
+    status, _, body = response_parts(server.handle_request(WebRequest(
         b'POST', {b'origin': b'http://localhost'}, request, path)))
     assert status == b'HTTP/1.1 200 OK' and json.loads(body) == 6
     assert calls[0]['action'] == 'version'
@@ -128,7 +128,7 @@ def test_rpc_path_ignores_query_and_trailing_slash(cors_settings, path):
     calls = []
     server = WebServer(lambda request: pytest.fail('legacy handler used'),
                        lambda request, context: calls.append(request) or completed(None))
-    status, _, _ = response_parts(server.handlerWrapper(WebRequest(
+    status, _, _ = response_parts(server.handle_request(WebRequest(
         b'POST', {b'origin': b'http://localhost', b'authorization': b'Bearer secret'},
         b'{"jsonrpc":"2.0","method":"collection.get"}', path)))
     assert status == b'HTTP/1.1 204 No Content' and len(calls) == 1
@@ -140,7 +140,7 @@ def test_empty_api_key_disables_authentication_for_both_apis(cors_settings):
     calls = []
     server = WebServer(lambda request: pytest.fail('legacy handler used'),
                        lambda request, context: calls.append(request) or completed(None))
-    status, _, _ = response_parts(server.handlerWrapper(WebRequest(
+    status, _, _ = response_parts(server.handle_request(WebRequest(
         b'POST', {}, b'{"jsonrpc":"2.0","id":1,"method":"collection.get"}', b'/api/v1')))
     assert status == b'HTTP/1.1 204 No Content' and len(calls) == 1
     owner = AnkiConnect()

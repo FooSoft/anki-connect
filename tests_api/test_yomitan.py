@@ -12,11 +12,11 @@ import pytest
 
 from plugin.web import WebRequest, WebServer
 from plugin.protocol import completed
-from tests_api.test_runtime import admitted, call, native
+from tests_api.helpers import call
 
 
 def exchange(owner, drain, request):
-    pending = owner.server.handlerWrapper(WebRequest(b'POST', {
+    pending = owner.server.handle_request(WebRequest(b'POST', {
         b'origin': b'chrome-extension://yomitan',
     }, json.dumps(request).encode()))
     drain()
@@ -196,7 +196,7 @@ def test_legacy_null_result_is_json_and_notification_and_preflight_are_empty(ver
     monkeypatch.setattr(util, 'setting', lambda key: util.DEFAULT_CONFIG[key])
     value = None if version <= 4 else {'result': None, 'error': None}
     server = WebServer(lambda request: completed(value), lambda request, context: completed(None))
-    raw = server.handlerWrapper(WebRequest(b'POST', {}, json.dumps({
+    raw = server.handle_request(WebRequest(b'POST', {}, json.dumps({
         'action': 'updateNoteFields', 'version': version, 'params': {'note': {}}}).encode())).value
     headers, body = raw.split(b'\r\n\r\n', 1)
     assert json.loads(body) == value
@@ -204,7 +204,7 @@ def test_legacy_null_result_is_json_and_notification_and_preflight_are_empty(ver
         assert body == b'null' and b'Content-Length: 4\r\n' in headers + b'\r\n'
     for request in [WebRequest(b'OPTIONS', {}, b''),
                     WebRequest(b'POST', {}, b'{"jsonrpc":"2.0","method":"collection.get"}', b'/api/v1')]:
-        reply = server.handlerWrapper(request)
+        reply = server.handle_request(request)
         raw = reply.value if hasattr(reply, 'value') else reply
         assert raw.split(b'\r\n\r\n', 1)[1] == b''
 

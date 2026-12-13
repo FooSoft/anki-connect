@@ -2,7 +2,7 @@
 import pytest
 
 from plugin.protocol import ApiError
-from tests_api.test_runtime import call, native
+from tests_api.helpers import call
 
 
 def new_cards(service, count=3):

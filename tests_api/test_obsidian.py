@@ -13,7 +13,7 @@ import pytest
 
 from plugin import util
 from plugin.web import WebRequest
-from tests_api.test_runtime import admitted, call, native
+from tests_api.helpers import call
 
 
 def request(action, **params):
@@ -62,7 +62,7 @@ def parse(reply):
 
 def exchange(admitted, payload):
     owner, _, drain, _, _ = admitted
-    pending = owner.server.handlerWrapper(WebRequest(b'POST', {
+    pending = owner.server.handle_request(WebRequest(b'POST', {
         b'origin': b'app://obsidian.md',
     }, json.dumps(payload).encode()))
     drain()

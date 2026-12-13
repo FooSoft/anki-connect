@@ -12,7 +12,7 @@ import pytest
 from plugin import compat
 from plugin.legacy import Legacy
 from plugin.protocol import ApiError, timestamp
-from tests_api.test_runtime import admitted, call, native
+from tests_api.helpers import call
 
 
 def old(native, action, **params):

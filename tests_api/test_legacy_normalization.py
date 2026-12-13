@@ -10,7 +10,6 @@ import pytest
 
 from plugin import compat, util
 from plugin.web import WebRequest
-from tests_api.test_runtime import admitted, native
 from tests_api.test_yomitan import exchange
 
 
@@ -405,12 +404,12 @@ def test_permission_context_and_origin_checks_survive_null_params(admitted, monk
     monkeypatch.setattr(owner, 'permission', lambda origin, allowed: seen.append((origin, allowed)) or {'permission': 'denied'})
     request = WebRequest(b'POST', {b'origin': b'https://unknown.example'},
                          b'{"action":"requestPermission","version":"6","params":null}')
-    pending = owner.server.handlerWrapper(request)
+    pending = owner.server.handle_request(request)
     drain()
     assert seen == [('https://unknown.example', False)]
     assert json.loads(pending.value.split(b'\r\n\r\n')[1]) == {'result': {'permission': 'denied'}, 'error': None}
     request.body = b'{"action":"version","version":"6","params":null}'
-    assert owner.server.handlerWrapper(request).startswith(b'HTTP/1.1 403 Forbidden')
+    assert owner.server.handle_request(request).startswith(b'HTTP/1.1 403 Forbidden')
 
 
 @pytest.mark.parametrize('value', [True, 1.5, '1.5', '1e3', '999 OR cid:1', 2**63, {'id': 1}])

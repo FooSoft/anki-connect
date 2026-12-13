@@ -13,7 +13,7 @@ from pathlib import Path
 
 from plugin import util
 from plugin.web import WebClient
-from tests_api.test_runtime import admitted, native, native_media_name
+from tests_api.helpers import native_media_name
 
 
 FIELDS = ['word', 'rubytextHtml', 'example_sentence', 'audio_for_word',
@@ -76,7 +76,7 @@ def socket_invoke(owner, drain, action, **params):
     transport, peer = socket.socketpair()
     transport.setblocking(False)
     peer.settimeout(2)
-    client = WebClient(transport, owner.server.handlerWrapper)
+    client = WebClient(transport, owner.server.handle_request)
     try:
         peer.sendall(b'GET / HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nContent-Type: application/json\r\n'
                      + b'Content-Length: ' + str(len(payload)).encode() + b'\r\n\r\n' + payload)

@@ -14,7 +14,7 @@ import pytest
 from plugin import util
 from plugin.web import WebRequest
 from tests_api.test_cors import response_parts
-from tests_api.test_runtime import admitted, native, native_media_name
+from tests_api.helpers import native_media_name
 
 
 @pytest.mark.parametrize('origin', [b'https://app.asbplayer.dev', b'chrome-extension://asbplayer'])
@@ -30,7 +30,7 @@ def test_asbplayer_browser_fetch_mining_media_update_and_status(admitted, monkey
     monkeypatch.setitem(util.DEFAULT_CONFIG, 'webCorsOriginList', allowed)
     headers = {b'origin': origin, b'content-type': b'text/plain;charset=UTF-8'}
 
-    status, cors, body = response_parts(owner.server.handlerWrapper(WebRequest(b'OPTIONS', {
+    status, cors, body = response_parts(owner.server.handle_request(WebRequest(b'OPTIONS', {
         b'origin': origin, b'access-control-request-method': b'POST',
         b'access-control-request-private-network': b'true',
     }, b'')))
@@ -44,7 +44,7 @@ def test_asbplayer_browser_fetch_mining_media_update_and_status(admitted, monkey
             request['params'] = params
         if api_key:
             request['key'] = api_key
-        pending = owner.server.handlerWrapper(WebRequest(b'POST', headers, json.dumps(request).encode()))
+        pending = owner.server.handle_request(WebRequest(b'POST', headers, json.dumps(request).encode()))
         drain()
         status, cors, body = response_parts(pending)
         assert status == b'HTTP/1.1 200 OK' and cors[b'Access-Control-Allow-Origin'] == origin

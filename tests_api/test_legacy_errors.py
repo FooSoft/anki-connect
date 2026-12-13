@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 
 from plugin import AnkiConnect, util
-from tests_api.test_runtime import admitted, native
 from tests_api.test_yomitan import exchange
 
 
@@ -352,7 +351,7 @@ def test_api_log_records_legacy_requests_and_replies_without_key(admitted, monke
     owner, _, drain, _, _ = admitted
     monkeypatch.setitem(util.DEFAULT_CONFIG, 'apiKey', 'secret')
     monkeypatch.setitem(util.DEFAULT_CONFIG, 'apiLogPath', str(tmp_path / 'api.log'))
-    owner.initLogging()
+    owner.init_logging()
     try:
         assert exchange(owner, drain, {'action': 'deckNames', 'version': 6, 'key': 'secret'}) == {
             'result': ['Default'], 'error': None}

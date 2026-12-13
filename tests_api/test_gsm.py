@@ -16,11 +16,11 @@ import pytest
 from plugin import util
 from plugin.web import WebRequest
 from tests_api.test_cors import response_parts
-from tests_api.test_runtime import admitted, call, native, native_media_name
+from tests_api.helpers import call, native_media_name
 
 
 def exchange(owner, drain, payload, headers=None):
-    pending = owner.server.handlerWrapper(WebRequest(b'POST', headers or {
+    pending = owner.server.handle_request(WebRequest(b'POST', headers or {
         b'content-type': b'application/json'}, json.dumps(payload).encode()))
     drain()
     status, _, body = response_parts(pending)

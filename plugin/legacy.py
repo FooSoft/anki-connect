@@ -17,6 +17,18 @@ EMPTY_NOTE = 'cannot create note because it is empty'
 MEDIA_KINDS = ('audio', 'video', 'picture')
 MEDIA_SIZE_LIMIT = 64 * 1024 * 1024
 
+# Legacy action name -> Legacy handler, filled by @handles on the methods below.
+HANDLERS = {}
+
+
+def handles(*names):
+    def register(function):
+        for name in names:
+            assert name not in HANDLERS, name
+            HANDLERS[name] = function
+        return function
+    return register
+
 
 def integer(value):
     """Accept decimal strings without rounding numbers or interpreting truthiness."""
@@ -548,7 +560,7 @@ class Legacy:
         return self.install(params, self.acquire(params))
 
     def prepare_gui_media(self, fields, source):
-        session = self.runtime.session
+        session = self.runtime.current_session()
         def prepare(service):
             self.service = service
             self.attachments(fields, source)
@@ -626,186 +638,225 @@ class Legacy:
             result['nextReviews'] = self.next_reviews(id)
         return result if requested is None else {key: value for key, value in result.items() if key in requested}
 
-    def gui_call(self, name, p, draft_fields=None):
+    def gui_execute(self, method, **params):
+        return self.runtime.gui.execute(method, params)
+
+    def accepted(self, method, value, final=lambda value: value, **params):
+        """Admit a v1 call now; legacy barriers reply with ``final`` applied to its eventual result."""
         runtime = self.runtime
-        gui = runtime.gui
-        def call(method, **params):
-            return gui.execute(method, params)
-        def accepted(method, value, final=lambda value: value, **params):
-            pending = runtime.await_value(runtime.invoke(method, runtime.dispatcher.params(method, params)))
-            return Accepted(value, pending, final)
-        if name == 'getProfiles':
-            return [value['name'] for value in gui.profiles_list()]
-        if name == 'getActiveProfile':
-            value = gui.profiles_getActive()
-            return value['name'] if value else None
-        if name == 'loadProfile':
-            if p['name'] not in self.owner.window().pm.profiles():
-                return False
-            return accepted('profiles.switch', True, lambda value: True, name=p['name'])
-        if name == 'sync':
-            runtime.require_capability('collection.sync')
-            if not self.owner.window().pm.sync_auth():
-                raise ApiError('authenticationRequired', 'sync: auth not configured')
-            return accepted('collection.sync', None, lambda value: None)
-        if name == 'reloadCollection':
-            call('collection.refresh', target='cachesAndWindows')
-            return None
-        if name == 'guiBrowse':
-            sort = p['reorderCards']
-            if sort is not None:
-                if not isinstance(sort, dict):
-                    raise ApiError('invalidParams', 'reorderCards should be a dict: ' + str(sort))
-                if 'columnId' not in sort or 'order' not in sort:
-                    raise ApiError('invalidParams', 'Must provide a "columnId" and a "order" property"')
-                if sort['order'] not in ('ascending', 'descending'):
-                    raise ApiError('invalidParams', 'invalid card order: ' + str(sort['order']))
-                if not compat.browser_column_exists(self.ensure_service().col, sort['columnId']):
-                    raise ApiError('invalidParams', 'invalid columnId: ' + str(sort['columnId']))
-                sort = {'column': sort['columnId'], 'direction': sort['order']}
-            value = call('browser.open', query=p['query'], sort=sort)
-            if isinstance(value, Deferred):
-                pending = Deferred()
-                def translate(source):
-                    error = source.error
-                    if isinstance(error, ApiError) and str(error) == 'Browser sort column is not active.':
-                        error = ApiError('invalidParams', 'invalid columnId: ' + str(p['reorderCards']['columnId']))
-                    pending.resolve(source.value, error)
-                value.then(translate)
-                value = pending
-            def project(_):
-                return [] if p['query'] is None else self.native_search('cards', p['query'])
-            return value.map(project) if isinstance(value, Deferred) else project(value)
-        if name in ('guiSelectNote', 'guiSelectCard'):
-            if not gui.browser():
-                return False
-            try:
-                call('browser.select', cardIds=[str(p.get('card', p.get('note')))])
-            except Exception as error:
-                if not is_missing(error):
-                    raise
-                # Historically a missing card only cleared the selection.
-                call('browser.select', cardIds=[])
-            return True
-        if name == 'guiSelectedNotes':
-            return [int(id) for id in call('browser.getSelection')['selectedNoteIds']]
-        if name == 'guiEditNote':
-            return accepted('editors.openNote', None, lambda value: None, noteId=str(p['note']))
-        if name == 'guiAddCards':
-            if p['note']:
-                self.require_note_names(p['note'])
-                self.s('decks.get', deck=self.ref(p['note']['deckName']))
-            note = self.created_note(p['note']) if p['note'] else None
-            session = runtime.session
-            def open_add(_=None):
-                runtime.capture(session)
-                if note:
-                    note.pop('duplicates', None)
-                    note.pop('rejectEmptyQuestions', None)
-                    note.pop(LEGACY_SKIP_CLOZE, None)
-                return accepted('editors.openAdd', 0, lambda value: int(value['noteId'] or 0), **({'note': note} if note else {}))
-            if note and any(p['note'].get(kind) for kind in MEDIA_KINDS):
-                return self.prepare_gui_media(note['fields'], p['note']).map(open_add)
-            return open_add()
-        if name == 'guiAddNoteSetData':
-            dialog = gui.add_dialog()
-            if dialog is None:
-                return {'error': 'Add Note dialog is not open', 'code': 1}
-            source = copy.deepcopy(p['note'])
-            self.ensure_service()
-            for key, kind, label in [('deckName', 'deck', 'Deck'), ('modelName', 'noteType', 'Model')]:
-                if key in source:
-                    try:
-                        self.resolve(self.ref(source[key]), kind)
-                    except ApiError as error:
-                        if error.kind == 'notFound':
-                            raise ApiError(error.kind, '{} "{}" not found'.format(label, source[key])) from error
-                        raise
-            if 'fields' in source:
-                names = draft_fields
-                if names is None:
-                    if 'modelName' in source or hasattr(dialog.editor, 'note'):
-                        model = self.model(source['modelName']) if 'modelName' in source else dialog.editor.note.note_type()
-                        names = [value['name'] for value in model['flds']]
-                    else:
-                        # Svelte keeps the selected note type in the webview.
-                        # Read its draft asynchronously before matching field keys.
-                        return gui.editor_record(dialog, 'add').map(
-                            lambda record: self.gui_call(name, p, list(record['fields'])))
-                for field in source['fields'] or {}:
-                    if self.field_name(field, names) is None:
-                        raise ApiError('notFound', 'Field "' + field + '" not found in current note')
-                source['fields'] = self.fields(source['fields'], names)
-            patch = {key: value for key, value in source.items() if key in ('fields', 'tags')}
-            if 'tags' in patch:
-                patch['tags'] = self.normalize_tags(patch['tags'])
-            for old, new in [('deckName', 'deck'), ('modelName', 'noteType')]:
-                if old in source:
-                    patch[new] = self.ref(source[old])
-            editor_id = gui.register(dialog, 'add')
-            session = runtime.session
-            def update(_=None):
-                runtime.capture(session)
-                return call('editors.updateDraft', editorId=editor_id, patch=patch,
-                            mode='append' if p['append'] else 'replace')
-            value = (self.prepare_gui_media(patch['fields'], source).map(update)
-                     if 'fields' in patch and any(source.get(kind) for kind in MEDIA_KINDS)
-                     else update())
-            if isinstance(value, Deferred):
-                pending = Deferred()
-                def finished(source):
-                    error = source.error
-                    if isinstance(error, ApiError) and str(error).startswith('Unknown field: '):
-                        error = ApiError(error.kind, 'Field "' + str(error)[len('Unknown field: '):] + '" not found in current note')
-                    pending.resolve(True if error is None else None, error)
-                value.then(finished)
-                return pending
-            return True
-        if name in ('guiReviewActive', 'guiCurrentCard', 'guiStartCardTimer', 'guiShowQuestion',
-                    'guiShowAnswer', 'guiPlayAudio', 'guiAnswerCard') and self.owner.reviewer() is None:
+        pending = runtime.await_value(runtime.invoke(method, runtime.dispatcher.params(method, params)))
+        return Accepted(value, pending, final)
+
+    def require_reviewer(self):
+        if self.owner.reviewer() is None:
             raise ApiError('invalidState', 'reviewer is not available')
-        if name == 'guiReviewActive':
-            return call('reviewer.get')['active']
-        if name == 'guiCurrentCard':
-            value = call('reviewer.get')
-            if not value['active']:
-                raise ApiError('invalidState', 'Gui review is not currently active.')
-            record = self.record('cards', value['card']['id'])
-            keep = ('cardId', 'fields', 'fieldOrder', 'question', 'answer', 'modelName', 'deckName', 'css')
-            return {**{key: record[key] for key in keep}, 'buttons': [ease for ease, _ in enumerate(value['answers'], 1)],
-                    'nextReviews': [item['label'] for item in value['answers']], 'template': gui.reviewer().card.template()['name']}
-        if name in ('guiStartCardTimer', 'guiShowQuestion', 'guiShowAnswer', 'guiPlayAudio', 'guiAnswerCard'):
-            value = call('reviewer.get')
-            if not value['active']:
-                return False
-            method = {'guiStartCardTimer': 'reviewer.startTimer', 'guiShowQuestion': 'reviewer.showQuestion',
-                      'guiShowAnswer': 'reviewer.showAnswer', 'guiPlayAudio': 'reviewer.playAudio', 'guiAnswerCard': 'reviewer.answer'}[name]
-            if name == 'guiAnswerCard':
-                ease = p['ease']
-                # Eases number the offered buttons, which v1 learning cards limit to three.
-                if value['side'] != 'answer' or type(ease) is not int or not 1 <= ease <= len(value['answers']):
-                    return False
-                return accepted(method, True, lambda value: True, stateToken=value['stateToken'],
-                                rating=value['answers'][ease - 1]['rating'])
-            call(method, stateToken=value['stateToken'])
-            return True
-        if name in ('guiUndo', 'guiCheckDatabase'):
-            return accepted('collection.undo' if name == 'guiUndo' else 'collection.checkIntegrity', True, lambda value: True)
-        if name == 'guiImportFile':
-            return accepted('application.importFile', None, lambda value: None, **({'path': p['path']} if p['path'] else {}))
-        if name == 'guiExitAnki':
-            call('application.exit')
-            return None
-        if name in ('guiDeckOverview', 'guiDeckReview', 'guiDeckBrowser'):
-            if name != 'guiDeckBrowser':
+
+    @handles('getProfiles')
+    def get_profiles(self, name, p):
+        return [value['name'] for value in self.runtime.gui.profiles_list()]
+
+    @handles('getActiveProfile')
+    def get_active_profile(self, name, p):
+        value = self.runtime.gui.profiles_getActive()
+        return value['name'] if value else None
+
+    @handles('loadProfile')
+    def load_profile(self, name, p):
+        if p['name'] not in self.owner.window().pm.profiles():
+            return False
+        return self.accepted('profiles.switch', True, lambda value: True, name=p['name'])
+
+    @handles('sync')
+    def sync(self, name, p):
+        self.runtime.require_capability('collection.sync')
+        if not self.owner.window().pm.sync_auth():
+            raise ApiError('authenticationRequired', 'sync: auth not configured')
+        return self.accepted('collection.sync', None, lambda value: None)
+
+    @handles('reloadCollection')
+    def reload_collection(self, name, p):
+        self.gui_execute('collection.refresh', target='cachesAndWindows')
+        return None
+
+    @handles('guiBrowse')
+    def gui_browse(self, name, p):
+        sort = p['reorderCards']
+        if sort is not None:
+            if not isinstance(sort, dict):
+                raise ApiError('invalidParams', 'reorderCards should be a dict: ' + str(sort))
+            if 'columnId' not in sort or 'order' not in sort:
+                raise ApiError('invalidParams', 'Must provide a "columnId" and a "order" property"')
+            if sort['order'] not in ('ascending', 'descending'):
+                raise ApiError('invalidParams', 'invalid card order: ' + str(sort['order']))
+            if not compat.browser_column_exists(self.ensure_service().col, sort['columnId']):
+                raise ApiError('invalidParams', 'invalid columnId: ' + str(sort['columnId']))
+            sort = {'column': sort['columnId'], 'direction': sort['order']}
+        value = self.gui_execute('browser.open', query=p['query'], sort=sort)
+        if isinstance(value, Deferred):
+            pending = Deferred()
+            def translate(source):
+                error = source.error
+                if isinstance(error, ApiError) and str(error) == 'Browser sort column is not active.':
+                    error = ApiError('invalidParams', 'invalid columnId: ' + str(p['reorderCards']['columnId']))
+                pending.resolve(source.value, error)
+            value.then(translate)
+            value = pending
+        def project(_):
+            return [] if p['query'] is None else self.native_search('cards', p['query'])
+        return value.map(project) if isinstance(value, Deferred) else project(value)
+
+    @handles('guiSelectNote', 'guiSelectCard')
+    def gui_select(self, name, p):
+        if not self.runtime.gui.browser():
+            return False
+        try:
+            self.gui_execute('browser.select', cardIds=[str(p.get('card', p.get('note')))])
+        except Exception as error:
+            if not is_missing(error):
+                raise
+            # Historically a missing card only cleared the selection.
+            self.gui_execute('browser.select', cardIds=[])
+        return True
+
+    @handles('guiSelectedNotes')
+    def gui_selected_notes(self, name, p):
+        return [int(id) for id in self.gui_execute('browser.getSelection')['selectedNoteIds']]
+
+    @handles('guiEditNote')
+    def gui_edit_note(self, name, p):
+        return self.accepted('editors.openNote', None, lambda value: None, noteId=str(p['note']))
+
+    @handles('guiAddCards')
+    def gui_add_cards(self, name, p):
+        if p['note']:
+            self.require_note_names(p['note'])
+            self.s('decks.get', deck=self.ref(p['note']['deckName']))
+        note = self.created_note(p['note']) if p['note'] else None
+        session = self.runtime.current_session()
+        def open_add(_=None):
+            self.runtime.capture(session)
+            if note:
+                note.pop('duplicates', None)
+                note.pop('rejectEmptyQuestions', None)
+                note.pop(LEGACY_SKIP_CLOZE, None)
+            return self.accepted('editors.openAdd', 0, lambda value: int(value['noteId'] or 0), **({'note': note} if note else {}))
+        if note and any(p['note'].get(kind) for kind in MEDIA_KINDS):
+            return self.prepare_gui_media(note['fields'], p['note']).map(open_add)
+        return open_add()
+
+    @handles('guiAddNoteSetData')
+    def gui_add_note_set_data(self, name, p, draft_fields=None):
+        dialog = self.runtime.gui.add_dialog()
+        if dialog is None:
+            return {'error': 'Add Note dialog is not open', 'code': 1}
+        source = copy.deepcopy(p['note'])
+        self.ensure_service()
+        for key, kind, label in [('deckName', 'deck', 'Deck'), ('modelName', 'noteType', 'Model')]:
+            if key in source:
                 try:
-                    self.s('decks.get', deck=self.ref(p['name']))
-                except ApiError:
-                    return False
-            call('application.navigate', view={'guiDeckOverview': 'deckOverview', 'guiDeckReview': 'review', 'guiDeckBrowser': 'deckBrowser'}[name],
-                 **({'deck': self.ref(p['name'])} if name != 'guiDeckBrowser' else {}))
-            return None if name == 'guiDeckBrowser' else True
-        raise ApiError('methodNotFound', 'Unknown GUI action.')
+                    self.resolve(self.ref(source[key]), kind)
+                except ApiError as error:
+                    if error.kind == 'notFound':
+                        raise ApiError(error.kind, '{} "{}" not found'.format(label, source[key])) from error
+                    raise
+        if 'fields' in source:
+            names = draft_fields
+            if names is None:
+                if 'modelName' in source or hasattr(dialog.editor, 'note'):
+                    model = self.model(source['modelName']) if 'modelName' in source else dialog.editor.note.note_type()
+                    names = [value['name'] for value in model['flds']]
+                else:
+                    # Svelte keeps the selected note type in the webview.
+                    # Read its draft asynchronously before matching field keys.
+                    return self.runtime.gui.editor_record(dialog, 'add').map(
+                        lambda record: self.gui_add_note_set_data(name, p, list(record['fields'])))
+            for field in source['fields'] or {}:
+                if self.field_name(field, names) is None:
+                    raise ApiError('notFound', 'Field "' + field + '" not found in current note')
+            source['fields'] = self.fields(source['fields'], names)
+        patch = {key: value for key, value in source.items() if key in ('fields', 'tags')}
+        if 'tags' in patch:
+            patch['tags'] = self.normalize_tags(patch['tags'])
+        for old, new in [('deckName', 'deck'), ('modelName', 'noteType')]:
+            if old in source:
+                patch[new] = self.ref(source[old])
+        editor_id = self.runtime.gui.register(dialog, 'add')
+        session = self.runtime.current_session()
+        def update(_=None):
+            self.runtime.capture(session)
+            return self.gui_execute('editors.updateDraft', editorId=editor_id, patch=patch,
+                                     mode='append' if p['append'] else 'replace')
+        value = (self.prepare_gui_media(patch['fields'], source).map(update)
+                 if 'fields' in patch and any(source.get(kind) for kind in MEDIA_KINDS)
+                 else update())
+        if isinstance(value, Deferred):
+            pending = Deferred()
+            def finished(source):
+                error = source.error
+                if isinstance(error, ApiError) and str(error).startswith('Unknown field: '):
+                    error = ApiError(error.kind, 'Field "' + str(error)[len('Unknown field: '):] + '" not found in current note')
+                pending.resolve(True if error is None else None, error)
+            value.then(finished)
+            return pending
+        return True
+
+    @handles('guiReviewActive')
+    def gui_review_active(self, name, p):
+        self.require_reviewer()
+        return self.gui_execute('reviewer.get')['active']
+
+    @handles('guiCurrentCard')
+    def gui_current_card(self, name, p):
+        self.require_reviewer()
+        value = self.gui_execute('reviewer.get')
+        if not value['active']:
+            raise ApiError('invalidState', 'Gui review is not currently active.')
+        record = self.record('cards', value['card']['id'])
+        keep = ('cardId', 'fields', 'fieldOrder', 'question', 'answer', 'modelName', 'deckName', 'css')
+        return {**{key: record[key] for key in keep}, 'buttons': [ease for ease, _ in enumerate(value['answers'], 1)],
+                'nextReviews': [item['label'] for item in value['answers']], 'template': self.runtime.gui.reviewer().card.template()['name']}
+
+    @handles('guiStartCardTimer', 'guiShowQuestion', 'guiShowAnswer', 'guiPlayAudio', 'guiAnswerCard')
+    def gui_reviewer_command(self, name, p):
+        self.require_reviewer()
+        value = self.gui_execute('reviewer.get')
+        if not value['active']:
+            return False
+        method = {'guiStartCardTimer': 'reviewer.startTimer', 'guiShowQuestion': 'reviewer.showQuestion',
+                  'guiShowAnswer': 'reviewer.showAnswer', 'guiPlayAudio': 'reviewer.playAudio', 'guiAnswerCard': 'reviewer.answer'}[name]
+        if name == 'guiAnswerCard':
+            ease = p['ease']
+            # Eases number the offered buttons, which v1 learning cards limit to three.
+            if value['side'] != 'answer' or type(ease) is not int or not 1 <= ease <= len(value['answers']):
+                return False
+            return self.accepted(method, True, lambda value: True, stateToken=value['stateToken'],
+                                 rating=value['answers'][ease - 1]['rating'])
+        self.gui_execute(method, stateToken=value['stateToken'])
+        return True
+
+    @handles('guiUndo', 'guiCheckDatabase')
+    def gui_collection_operation(self, name, p):
+        return self.accepted('collection.undo' if name == 'guiUndo' else 'collection.checkIntegrity', True, lambda value: True)
+
+    @handles('guiImportFile')
+    def gui_import_file(self, name, p):
+        return self.accepted('application.importFile', None, lambda value: None, **({'path': p['path']} if p['path'] else {}))
+
+    @handles('guiExitAnki')
+    def gui_exit_anki(self, name, p):
+        self.gui_execute('application.exit')
+        return None
+
+    @handles('guiDeckOverview', 'guiDeckReview', 'guiDeckBrowser')
+    def gui_deck_view(self, name, p):
+        if name != 'guiDeckBrowser':
+            try:
+                self.s('decks.get', deck=self.ref(p['name']))
+            except ApiError:
+                return False
+        self.gui_execute('application.navigate', view={'guiDeckOverview': 'deckOverview', 'guiDeckReview': 'review', 'guiDeckBrowser': 'deckBrowser'}[name],
+                         **({'deck': self.ref(p['name'])} if name != 'guiDeckBrowser' else {}))
+        return None if name == 'guiDeckBrowser' else True
 
     def call(self, name, p):
         """Run one action with parameters already bound by AnkiConnect.resolve_action."""
@@ -829,7 +880,7 @@ class Legacy:
                 except Exception:
                     # A profile switch can close the pinned collection before
                     # cleanup admission. Retain its journal for recovery there.
-                    self.media_transaction._active.discard(self.media_transaction.path)
+                    self.media_transaction.release()
                     self.media_transaction = None
                     raise
             return failure(error) if error else success(value)
@@ -856,396 +907,483 @@ class Legacy:
             return cleanup(error=error)
 
     def dispatch(self, name, p):
-        if name == 'version':
-            return util.setting('apiVersion')
-        if name == 'requestPermission':
-            return self.owner.permission(p['origin'], p['allowed'])
-        if name == 'apiReflect':
-            if not isinstance(p['scopes'], list):
-                raise ApiError('invalidParams', 'scopes has invalid value')
-            if not (p['actions'] is None or isinstance(p['actions'], list)):
-                raise ApiError('invalidParams', 'actions has invalid value')
-            if 'actions' not in p['scopes']:
-                return {'scopes': []}
-            names = p['actions'] if p['actions'] is not None else self.owner.legacy_actions()
-            return {'scopes': ['actions'], 'actions': [name for name in names if name in self.owner.legacy_actions()]}
-        if name.startswith('gui') or name in ('getProfiles', 'getActiveProfile', 'loadProfile', 'sync', 'reloadCollection'):
-            return self.gui_call(name, p)
-        if name in ('deckNames', 'deckNamesAndIds', 'modelNames', 'modelNamesAndIds'):
-            values = self.s('decks.list' if name.startswith('deck') else 'noteTypes.list')
-            return {value['name']: int(value['id']) for value in values} if name.endswith('AndIds') else [value['name'] for value in values]
-        if name in ('deckNameFromId', 'modelNameFromId'):
-            return self.s('decks.get' if name == 'deckNameFromId' else 'noteTypes.get',
-                          **({'deck': {'id': str(p['deckId'])}} if name == 'deckNameFromId' else {'noteType': {'id': str(p['modelId'])}}))['name']
-        if name == 'createDeck':
-            return int(self.s('decks.create', name=p['deck'])['id'])
-        if name == 'getDecks':
-            result = {}
-            for id in p['cards']:
-                card = self.s('cards.get', id=str(id))
-                result.setdefault(card['deck']['name'], []).append(id)
-            return result
-        if name == 'changeDeck':
-            target = self.s('decks.create', name=p['deck'])
-            # Historical bulk writes ignored card IDs that do not exist.
-            self.unwrap(self.s('cards.move', ids=self.ids(p['cards']), deck={'id': target['id']}), missing=True)
-            return None
-        if name == 'deleteDecks':
-            if not p['cardsToo']:
-                raise ApiError('invalidParams', "Since Anki 2.1.28 it's not possible to delete decks without deleting cards as well")
-            existing = {value['name'] for value in self.s('decks.list')}
-            self.unwrap(self.s('decks.delete', decks=[self.ref(name) for name in p['decks'] if name in existing], deleteCards=True))
-            return None
-        if name == 'getDeckStats':
-            # Native due-tree nodes: leaf names and each deck's own card total.
-            wanted = {int(self.s('decks.create', name=deck)['id']) for deck in p['decks']}
-            result = {}
-            def collect(node):
-                if node.deck_id in wanted:
-                    result[str(node.deck_id)] = {'deck_id': node.deck_id, 'name': node.name, 'new_count': node.new_count,
-                                                 'learn_count': node.learn_count, 'review_count': node.review_count,
-                                                 'total_in_deck': compat.deck_total(self.service.col, node)}
-                for child in node.children:
-                    collect(child)
-            collect(self.service.col.sched.deck_due_tree())
-            return result
-        if name == 'getDeckConfig':
-            try:
-                deck = self.s('decks.get', deck=self.ref(p['deck']))
-                return copy.deepcopy(self.service.col.decks.get_config(int(deck['presetId'])))
-            except ApiError as error:
-                if error.kind == 'notFound':
-                    return False
-                raise
-        if name in ('saveDeckConfig', 'setDeckConfigId', 'cloneDeckConfigId', 'removeDeckConfigId'):
-            if self.runtime.capability_reason('deckPresets.update', self.service.col):
-                return self.era_preset_action(name, p)
-            try:
-                if name == 'setDeckConfigId':
-                    refs = [self.ref(deck) for deck in p['decks']]
-                    for ref in refs:
-                        self.s('decks.get', deck=ref)
-                    self.unwrap(self.s('deckPresets.assign', decks=refs, preset={'id': str(p['configId'])}))
-                    return True
-                if name == 'cloneDeckConfigId':
-                    return int(self.s('deckPresets.create', name=p['name'], cloneFrom={'id': str(p['cloneFrom'])})['id'])
-                if name == 'removeDeckConfigId':
-                    self.s('deckPresets.delete', preset={'id': str(p['configId'])}, replacement={'id': '1'})
-                    return True
-                settings = self.preset_patch(p['config'])
-                self.s('deckPresets.update', preset={'id': str(p['config']['id'])}, name=p['config']['name'], settings=settings)
-                return True
-            except Exception:
+        handler = HANDLERS.get(name)
+        if handler is None:
+            raise ApiError('methodNotFound', 'Unsupported legacy action: ' + name)
+        return handler(self, name, p)
+
+    @handles('version')
+    def api_version(self, name, p):
+        return util.setting('apiVersion')
+
+    @handles('requestPermission')
+    def request_permission(self, name, p):
+        return self.owner.permission(p['origin'], p['allowed'])
+
+    @handles('apiReflect')
+    def api_reflect(self, name, p):
+        if not isinstance(p['scopes'], list):
+            raise ApiError('invalidParams', 'scopes has invalid value')
+        if not (p['actions'] is None or isinstance(p['actions'], list)):
+            raise ApiError('invalidParams', 'actions has invalid value')
+        if 'actions' not in p['scopes']:
+            return {'scopes': []}
+        names = p['actions'] if p['actions'] is not None else self.owner.legacy_actions()
+        return {'scopes': ['actions'], 'actions': [name for name in names if name in self.owner.legacy_actions()]}
+
+    @handles('deckNames', 'deckNamesAndIds', 'modelNames', 'modelNamesAndIds')
+    def deck_and_model_names(self, name, p):
+        values = self.s('decks.list' if name.startswith('deck') else 'noteTypes.list')
+        return {value['name']: int(value['id']) for value in values} if name.endswith('AndIds') else [value['name'] for value in values]
+
+    @handles('deckNameFromId', 'modelNameFromId')
+    def deck_or_model_name_from_id(self, name, p):
+        return self.s('decks.get' if name == 'deckNameFromId' else 'noteTypes.get',
+                      **({'deck': {'id': str(p['deckId'])}} if name == 'deckNameFromId' else {'noteType': {'id': str(p['modelId'])}}))['name']
+
+    @handles('createDeck')
+    def create_deck(self, name, p):
+        return int(self.s('decks.create', name=p['deck'])['id'])
+
+    @handles('getDecks')
+    def get_decks(self, name, p):
+        result = {}
+        for id in p['cards']:
+            card = self.s('cards.get', id=str(id))
+            result.setdefault(card['deck']['name'], []).append(id)
+        return result
+
+    @handles('changeDeck')
+    def change_deck(self, name, p):
+        target = self.s('decks.create', name=p['deck'])
+        # Historical bulk writes ignored card IDs that do not exist.
+        self.unwrap(self.s('cards.move', ids=self.ids(p['cards']), deck={'id': target['id']}), missing=True)
+        return None
+
+    @handles('deleteDecks')
+    def delete_decks(self, name, p):
+        if not p['cardsToo']:
+            raise ApiError('invalidParams', "Since Anki 2.1.28 it's not possible to delete decks without deleting cards as well")
+        existing = {value['name'] for value in self.s('decks.list')}
+        self.unwrap(self.s('decks.delete', decks=[self.ref(name) for name in p['decks'] if name in existing], deleteCards=True))
+        return None
+
+    @handles('getDeckStats')
+    def get_deck_stats(self, name, p):
+        # Native due-tree nodes: leaf names and each deck's own card total.
+        wanted = {int(self.s('decks.create', name=deck)['id']) for deck in p['decks']}
+        result = {}
+        def collect(node):
+            if node.deck_id in wanted:
+                result[str(node.deck_id)] = {'deck_id': node.deck_id, 'name': node.name, 'new_count': node.new_count,
+                                             'learn_count': node.learn_count, 'review_count': node.review_count,
+                                             'total_in_deck': compat.deck_total(self.service.col, node)}
+            for child in node.children:
+                collect(child)
+        collect(self.service.col.sched.deck_due_tree())
+        return result
+
+    @handles('getDeckConfig')
+    def get_deck_config(self, name, p):
+        try:
+            deck = self.s('decks.get', deck=self.ref(p['deck']))
+            return copy.deepcopy(self.service.col.decks.get_config(int(deck['presetId'])))
+        except ApiError as error:
+            if error.kind == 'notFound':
                 return False
-        if name == 'storeMediaFile':
-            return self.store_media(p)
-        if name == 'retrieveMediaFile':
-            try:
-                return self.s('media.get', filename=os.path.basename(p['filename']))['data']
-            except ApiError as error:
-                if error.kind == 'notFound':
-                    return False
+            raise
+
+    @handles('saveDeckConfig', 'setDeckConfigId', 'cloneDeckConfigId', 'removeDeckConfigId')
+    def write_deck_config(self, name, p):
+        if self.runtime.capability_reason('deckPresets.update', self.service.col):
+            return self.era_preset_action(name, p)
+        try:
+            if name == 'setDeckConfigId':
+                refs = [self.ref(deck) for deck in p['decks']]
+                for ref in refs:
+                    self.s('decks.get', deck=ref)
+                self.unwrap(self.s('deckPresets.assign', decks=refs, preset={'id': str(p['configId'])}))
+                return True
+            if name == 'cloneDeckConfigId':
+                return int(self.s('deckPresets.create', name=p['name'], cloneFrom={'id': str(p['cloneFrom'])})['id'])
+            if name == 'removeDeckConfigId':
+                self.s('deckPresets.delete', preset={'id': str(p['configId'])}, replacement={'id': '1'})
+                return True
+            settings = self.preset_patch(p['config'])
+            self.s('deckPresets.update', preset={'id': str(p['config']['id'])}, name=p['config']['name'], settings=settings)
+            return True
+        except Exception:
+            return False
+
+    @handles('storeMediaFile')
+    def store_media_file(self, name, p):
+        return self.store_media(p)
+
+    @handles('retrieveMediaFile')
+    def retrieve_media_file(self, name, p):
+        try:
+            return self.s('media.get', filename=os.path.basename(p['filename']))['data']
+        except ApiError as error:
+            if error.kind == 'notFound':
+                return False
+            raise
+
+    @handles('getMediaFilesNames')
+    def get_media_files_names(self, name, p):
+        return self.s('media.list', pattern=p['pattern'])
+
+    @handles('deleteMediaFile')
+    def delete_media_file(self, name, p):
+        try:
+            self.s('media.delete', filename=p['filename'])
+        except ApiError as error:
+            if error.kind != 'notFound':
                 raise
-        if name == 'getMediaFilesNames':
-            return self.s('media.list', pattern=p['pattern'])
-        if name == 'deleteMediaFile':
+        return None
+
+    @handles('getMediaDirPath')
+    def get_media_dir_path(self, name, p):
+        return self.s('media.getDirectory')['path']
+
+    @handles('canAddNote', 'canAddNoteWithErrorDetail', 'canAddNotes', 'canAddNotesWithErrorDetail')
+    def can_add_notes(self, name, p):
+        sources = p.get('notes', [p.get('note')])
+        result = [self.validate(source) for source in sources]
+        if not name.endswith('WithErrorDetail'):
+            result = [item['canAdd'] for item in result]
+        return result if name.startswith('canAddNotes') else result[0]
+
+    @handles('addNote', 'addNotes')
+    def insert_notes(self, name, p):
+        if name == 'addNotes':
+            prepared, indices, errors = [], [], {}
+            for index, source in enumerate(p['notes']):
+                try:
+                    prepared.append(self.created_note(source, pure=True))
+                    indices.append(index)
+                except Exception as error:
+                    errors[index] = str(error)
+            _, failures = self.service.prepare_notes(prepared)
+            for failure in failures:
+                index = indices[failure['index']]
+                errors[index] = (self.note_error({'items': [failure]}, p['notes'][index])
+                                 or failure['error']['message'])
+            if errors:
+                raise ApiError('validationFailed', str([errors[index] for index in sorted(errors)]), {'items': failures})
+        try:
+            values = self.add_notes(p.get('notes', [p.get('note')]), True)
+        except Exception as error:
+            if name == 'addNotes':
+                items = error.details.get('items', []) if isinstance(error, ApiError) and error.details else []
+                errors = [self.validation_error({'items': [item]}) or item.get('error', {}).get('message', str(error))
+                          for item in items]
+                raise ApiError(getattr(error, 'kind', 'internalError'), str(errors or [str(error)]),
+                               getattr(error, 'details', None)) from error
+            raise
+        return values if name == 'addNotes' else values[0]
+
+    @handles('updateNote', 'updateNoteFields', 'updateNoteTags')
+    def update_note(self, name, p):
+        source = p['note']
+        source = {'id': source, 'tags': p['tags']} if name == 'updateNoteTags' else copy.deepcopy(source)
+        patch = {}
+        if 'fields' in source or any(source.get(kind) for kind in MEDIA_KINDS):
+            current = self.s('notes.get', id=str(source['id']))
+            patch['fields'] = self.fields(source.get('fields'), current['fields'])
+            # Attachments may target a field omitted from the text patch.
+            for kind in MEDIA_KINDS:
+                for entry in self.array(source.get(kind)):
+                    if entry:
+                        for field in self.media_targets(entry, current['fields']):
+                            patch['fields'].setdefault(field, current['fields'][field])
+        if name != 'updateNoteFields' and 'tags' in source:
+            patch['tags'] = self.normalize_tags(source['tags'])
+        if not patch:
+            raise ApiError('invalidParams', 'Must provide a "fields" or "tags" property.')
+        self.runtime.dispatcher.params('notes.update', {'id': str(source['id']), 'patch': patch})
+        if 'fields' in patch:
+            self.attachments(patch['fields'], source)
+        self.s('notes.update', id=str(source['id']), patch=patch)
+        return None
+
+    @handles('updateNoteModel')
+    def update_note_model(self, name, p):
+        source = p['note']
+        if not source.get('id'):
+            raise ApiError('invalidParams', 'Note ID is required')
+        if not source.get('modelName'):
+            raise ApiError('invalidParams', 'Model name is required')
+        if not source.get('fields') or not isinstance(source['fields'], dict):
+            raise ApiError('invalidParams', 'Fields must be provided as a dictionary')
+        original = self.s('notes.get', id=str(source['id']))
+        try:
+            target = self.s('noteTypes.get', noteType=self.ref(source['modelName']))
+        except ApiError as error:
+            if error.kind == 'notFound':
+                raise ApiError(error.kind, "Model '" + source['modelName'] + "' not found", error.details) from error
+            raise
+        plan = self.s('notes.planConversion', source={'id': original['noteType']['id']}, target={'id': target['id']})
+        fields = {item['name']: '' for item in target['fields']}
+        fields.update(self.fields(source['fields'], fields))
+        # Historical conversion replaced tags; omitted or null tags clear them.
+        patch = {'fields': fields, 'tags': self.normalize_tags(source.get('tags'))}
+        # Validate content before conversion can change cards or review history.
+        self.runtime.dispatcher.params('notes.update', {'id': str(source['id']), 'patch': patch})
+        old = self.model(id=original['noteType']['id'])
+        for key, mapping in [('flds', plan['fields']), ('tmpls', plan['templates'])]:
+            names = [[item['name'] for item in old[key] if item['name'].lower() == entry['target'].lower()]
+                     for entry in mapping]
+            for matches in names:
+                if len(matches) > 1 or (key == 'tmpls' and not matches and len(old[key]) > 1):
+                    raise ApiError('compatibilityError', 'Explicit conversion mappings are required.')
+            # Raw mid assignment kept cards by ordinal. A lone source template without a
+            # namesake keeps Anki's positional mapping instead of losing its cards.
+            if key == 'tmpls' and not any(names):
+                continue
+            for entry, matches in zip(mapping, names):
+                entry['source'] = matches[0] if matches else None
+        self.s('notes.convert', ids=[str(source['id'])], target={'id': target['id']}, fields=plan['fields'], templates=plan['templates'], planToken=plan['token'])
+        self.s('notes.update', id=str(source['id']), patch=patch)
+        return None
+
+    @handles('getNoteTags')
+    def get_note_tags(self, name, p):
+        return self.s('notes.get', id=str(p['note']))['tags']
+
+    @handles('addTags', 'removeTags')
+    def change_tags(self, name, p):
+        tags = self.normalize_tags(p['tags'])
+        method = 'tags.remove' if name == 'removeTags' or not p.get('add', True) else 'tags.add'
+        self.unwrap(self.s(method, noteIds=self.ids(p['notes']), tags=tags), missing=True)
+        return None
+
+    @handles('getTags')
+    def get_tags(self, name, p):
+        return self.s('tags.list')
+
+    @handles('clearUnusedTags')
+    def clear_unused_tags(self, name, p):
+        self.s('tags.deleteUnused')
+        return None
+
+    @handles('replaceTags', 'replaceTagsInAllNotes')
+    def replace_tags(self, name, p):
+        ids = self.ids(p['notes']) if name == 'replaceTags' else None
+        if ids is not None:
+            ids = [value['id'] for value in self.unwrap(self.s('notes.getMany', ids=ids), missing=True) if value]
+        self.s('tags.replace', **{'from': p['tag_to_replace'], 'to': p['replace_with_tag']},
+               **({'noteIds': ids} if name == 'replaceTags' else {'allNotes': True}))
+        return None
+
+    @handles('findNotes', 'findCards')
+    def find_ids(self, name, p):
+        return [] if p['query'] is None else self.native_search('notes' if name == 'findNotes' else 'cards', p['query'])
+
+    @handles('notesInfo', 'cardsInfo', 'notesModTime', 'cardsModTime')
+    def notes_or_cards_info(self, name, p):
+        fields = p.get('fields') if name == 'cardsInfo' else None
+        if fields is not None and (not isinstance(fields, list) or not all(isinstance(field, str) for field in fields)):
+            raise ApiError('invalidParams', 'fields must be a list of card record field names.')
+        kind = 'notes' if name.startswith('notes') else 'cards'
+        ids = p.get(kind)
+        if name == 'notesInfo' and p['query'] is not None:
+            ids = self.native_search('notes', p['query'])
+        if ids is None:
+            raise ApiError('invalidParams', 'Must provide either "notes" or a "query"')
+        result = []
+        for id in ids:
             try:
-                self.s('media.delete', filename=p['filename'])
+                if name.endswith('ModTime'):
+                    native = self.service.note(str(id)) if kind == 'notes' else self.service.card(str(id))
+                    result.append({'noteId' if kind == 'notes' else 'cardId': int(id), 'mod': native.mod})
+                else:
+                    result.append(self.record(kind, id, fields))
+            except Exception as error:
+                if is_missing(error):
+                    result.append({})
+                else:
+                    raise
+        return result
+
+    @handles('deleteNotes')
+    def delete_notes(self, name, p):
+        self.unwrap(self.s('notes.delete', ids=self.ids(p['notes'])), missing=True)
+        return None
+
+    @handles('removeEmptyNotes')
+    def remove_empty_notes(self, name, p):
+        # Historically this silently deleted every unused note type. Sync
+        # clients call it routinely, so it now succeeds without deleting.
+        return None
+
+    @handles('cardsToNotes')
+    def cards_to_notes(self, name, p):
+        values = self.unwrap(self.s('cards.getMany', ids=self.ids(p['cards'])), missing=True)
+        return list(dict.fromkeys(int(value['noteId']) for value in values if value))
+
+    @handles('suspend', 'unsuspend')
+    def set_suspended(self, name, p):
+        for id in p['cards']:
+            self.s('cards.get', id=str(id))
+        values = self.unwrap(self.s('cards.setSuspended', ids=self.ids(p['cards']), suspended=False if name == 'unsuspend' else p['suspend']))
+        return None if name == 'unsuspend' else any(value['changed'] for value in values)
+
+    @handles('suspended', 'areSuspended')
+    def are_suspended(self, name, p):
+        if name == 'suspended':
+            return self.s('cards.get', id=str(p['card']))['scheduling']['queue'] == 'suspended'
+        ids = [p['card']] if name == 'suspended' else p['cards']
+        values = self.unwrap(self.s('cards.getMany', ids=self.ids(ids)), missing=name != 'suspended')
+        result = [value['scheduling']['queue'] == 'suspended' if value else None for value in values]
+        return result[0] if name == 'suspended' else result
+
+    @handles('areDue')
+    def are_due(self, name, p):
+        result = []
+        cards = self.unwrap(self.s('cards.getMany', ids=self.ids(p['cards'])), missing=True)
+        for id, card in zip(p['cards'], cards):
+            # Anki does not show suspended or buried cards, even new ones.
+            if card and card['scheduling']['queue'] in ('suspended', 'buriedByScheduler', 'buriedByUser'):
+                result.append(False)
+            elif self.all_pages('cards.search', query='cid:{} is:new'.format(id)):
+                result.append(True)
+            else:
+                # Historical queries depend on the latest review, including
+                # their IndexError when the card has no review history.
+                date, ivl = self.service.col.db.all('select id/1000.0, ivl from revlog where cid = ?', id)[-1]
+                result.append(bool(self.all_pages('cards.search', query='cid:{} is:due'.format(id)))
+                              if ivl >= -1200 else date - ivl <= time.time())
+        return result
+
+    @handles('getIntervals')
+    def get_intervals(self, name, p):
+        result = []
+        for id in p['cards']:
+            if self.all_pages('cards.search', query='cid:{} is:new'.format(id)):
+                result.append(0)
+            else:
+                intervals = self.service.col.db.list('select ivl from revlog where cid = ?', id)
+                result.append(intervals if p['complete'] else intervals[-1])
+        return result
+
+    @handles('getEaseFactors', 'setEaseFactors')
+    def ease_factors(self, name, p):
+        if name == 'getEaseFactors':
+            return [value['scheduling']['sm2EasePermille'] if value else None
+                    for value in self.unwrap(self.s('cards.getMany', ids=self.ids(p['cards'])), missing=True)]
+        result = []
+        for index, id in enumerate(p['cards']):
+            try:
+                self.s('cards.get', id=str(id))
             except ApiError as error:
                 if error.kind != 'notFound':
                     raise
+                result.append(False)
+                continue
+            self.s('advanced.cards.update', cardId=str(id), patch={'sm2EasePermille': p['easeFactors'][index]})
+            result.append(True)
+        return result
+
+    @handles('setSpecificValueOfCard')
+    def set_specific_value_of_card(self, name, p):
+        return self.expert_card(p)
+
+    @handles('forgetCards', 'setDueDate', 'relearnCards', 'answerCards')
+    def reschedule_cards(self, name, p):
+        if name == 'forgetCards':
+            self.unwrap(self.s('scheduling.reset', cardIds=self.ids(p['cards'])), missing=True)
             return None
-        if name == 'getMediaDirPath':
-            return self.s('media.getDirectory')['path']
-        if name in ('canAddNote', 'canAddNoteWithErrorDetail', 'canAddNotes', 'canAddNotesWithErrorDetail'):
-            sources = p.get('notes', [p.get('note')])
-            result = [self.validate(source) for source in sources]
-            if not name.endswith('WithErrorDetail'):
-                result = [item['canAdd'] for item in result]
-            return result if name.startswith('canAddNotes') else result[0]
-        if name in ('addNote', 'addNotes'):
-            if name == 'addNotes':
-                prepared, indices, errors = [], [], {}
-                for index, source in enumerate(p['notes']):
-                    try:
-                        prepared.append(self.created_note(source, pure=True))
-                        indices.append(index)
-                    except Exception as error:
-                        errors[index] = str(error)
-                _, failures = self.service.prepare_notes(prepared)
-                for failure in failures:
-                    index = indices[failure['index']]
-                    errors[index] = (self.note_error({'items': [failure]}, p['notes'][index])
-                                     or failure['error']['message'])
-                if errors:
-                    raise ApiError('validationFailed', str([errors[index] for index in sorted(errors)]), {'items': failures})
-            try:
-                values = self.add_notes(p.get('notes', [p.get('note')]), True)
-            except Exception as error:
-                if name == 'addNotes':
-                    items = error.details.get('items', []) if isinstance(error, ApiError) and error.details else []
-                    errors = [self.validation_error({'items': [item]}) or item.get('error', {}).get('message', str(error))
-                              for item in items]
-                    raise ApiError(getattr(error, 'kind', 'internalError'), str(errors or [str(error)]),
-                                   getattr(error, 'details', None)) from error
-                raise
-            return values if name == 'addNotes' else values[0]
-        if name in ('updateNote', 'updateNoteFields', 'updateNoteTags'):
-            source = p['note']
-            source = {'id': source, 'tags': p['tags']} if name == 'updateNoteTags' else copy.deepcopy(source)
-            patch = {}
-            if 'fields' in source or any(source.get(kind) for kind in MEDIA_KINDS):
-                current = self.s('notes.get', id=str(source['id']))
-                patch['fields'] = self.fields(source.get('fields'), current['fields'])
-                # Attachments may target a field omitted from the text patch.
-                for kind in MEDIA_KINDS:
-                    for entry in self.array(source.get(kind)):
-                        if entry:
-                            for field in self.media_targets(entry, current['fields']):
-                                patch['fields'].setdefault(field, current['fields'][field])
-            if name != 'updateNoteFields' and 'tags' in source:
-                patch['tags'] = self.normalize_tags(source['tags'])
-            if not patch:
-                raise ApiError('invalidParams', 'Must provide a "fields" or "tags" property.')
-            self.runtime.dispatcher.params('notes.update', {'id': str(source['id']), 'patch': patch})
-            if 'fields' in patch:
-                self.attachments(patch['fields'], source)
-            self.s('notes.update', id=str(source['id']), patch=patch)
-            return None
-        if name == 'updateNoteModel':
-            source = p['note']
-            if not source.get('id'):
-                raise ApiError('invalidParams', 'Note ID is required')
-            if not source.get('modelName'):
-                raise ApiError('invalidParams', 'Model name is required')
-            if not source.get('fields') or not isinstance(source['fields'], dict):
-                raise ApiError('invalidParams', 'Fields must be provided as a dictionary')
-            original = self.s('notes.get', id=str(source['id']))
-            try:
-                target = self.s('noteTypes.get', noteType=self.ref(source['modelName']))
-            except ApiError as error:
-                if error.kind == 'notFound':
-                    raise ApiError(error.kind, "Model '" + source['modelName'] + "' not found", error.details) from error
-                raise
-            plan = self.s('notes.planConversion', source={'id': original['noteType']['id']}, target={'id': target['id']})
-            fields = {item['name']: '' for item in target['fields']}
-            fields.update(self.fields(source['fields'], fields))
-            # Historical conversion replaced tags; omitted or null tags clear them.
-            patch = {'fields': fields, 'tags': self.normalize_tags(source.get('tags'))}
-            # Validate content before conversion can change cards or review history.
-            self.runtime.dispatcher.params('notes.update', {'id': str(source['id']), 'patch': patch})
-            old = self.model(id=original['noteType']['id'])
-            for key, mapping in [('flds', plan['fields']), ('tmpls', plan['templates'])]:
-                names = [[item['name'] for item in old[key] if item['name'].lower() == entry['target'].lower()]
-                         for entry in mapping]
-                for matches in names:
-                    if len(matches) > 1 or (key == 'tmpls' and not matches and len(old[key]) > 1):
-                        raise ApiError('compatibilityError', 'Explicit conversion mappings are required.')
-                # Raw mid assignment kept cards by ordinal. A lone source template without a
-                # namesake keeps Anki's positional mapping instead of losing its cards.
-                if key == 'tmpls' and not any(names):
-                    continue
-                for entry, matches in zip(mapping, names):
-                    entry['source'] = matches[0] if matches else None
-            self.s('notes.convert', ids=[str(source['id'])], target={'id': target['id']}, fields=plan['fields'], templates=plan['templates'], planToken=plan['token'])
-            self.s('notes.update', id=str(source['id']), patch=patch)
-            return None
-        if name == 'getNoteTags':
-            return self.s('notes.get', id=str(p['note']))['tags']
-        if name in ('addTags', 'removeTags'):
-            tags = self.normalize_tags(p['tags'])
-            method = 'tags.remove' if name == 'removeTags' or not p.get('add', True) else 'tags.add'
-            self.unwrap(self.s(method, noteIds=self.ids(p['notes']), tags=tags), missing=True)
-            return None
-        if name == 'getTags':
-            return self.s('tags.list')
-        if name == 'clearUnusedTags':
-            self.s('tags.deleteUnused')
-            return None
-        if name in ('replaceTags', 'replaceTagsInAllNotes'):
-            ids = self.ids(p['notes']) if name == 'replaceTags' else None
-            if ids is not None:
-                ids = [value['id'] for value in self.unwrap(self.s('notes.getMany', ids=ids), missing=True) if value]
-            self.s('tags.replace', **{'from': p['tag_to_replace'], 'to': p['replace_with_tag']},
-                   **({'noteIds': ids} if name == 'replaceTags' else {'allNotes': True}))
-            return None
-        if name in ('findNotes', 'findCards'):
-            return [] if p['query'] is None else self.native_search('notes' if name == 'findNotes' else 'cards', p['query'])
-        if name in ('notesInfo', 'cardsInfo', 'notesModTime', 'cardsModTime'):
-            fields = p.get('fields') if name == 'cardsInfo' else None
-            if fields is not None and (not isinstance(fields, list) or not all(isinstance(field, str) for field in fields)):
-                raise ApiError('invalidParams', 'fields must be a list of card record field names.')
-            kind = 'notes' if name.startswith('notes') else 'cards'
-            ids = p.get(kind)
-            if name == 'notesInfo' and p['query'] is not None:
-                ids = self.native_search('notes', p['query'])
-            if ids is None:
-                raise ApiError('invalidParams', 'Must provide either "notes" or a "query"')
-            result = []
-            for id in ids:
-                try:
-                    if name.endswith('ModTime'):
-                        native = self.service.note(str(id)) if kind == 'notes' else self.service.card(str(id))
-                        result.append({'noteId' if kind == 'notes' else 'cardId': int(id), 'mod': native.mod})
-                    else:
-                        result.append(self.record(kind, id, fields))
-                except Exception as error:
-                    if is_missing(error):
-                        result.append({})
-                    else:
-                        raise
-            return result
-        if name == 'deleteNotes':
-            self.unwrap(self.s('notes.delete', ids=self.ids(p['notes'])), missing=True)
-            return None
-        if name == 'removeEmptyNotes':
-            # Historically this silently deleted every unused note type. Sync
-            # clients call it routinely, so it now succeeds without deleting.
-            return None
-        if name == 'cardsToNotes':
-            values = self.unwrap(self.s('cards.getMany', ids=self.ids(p['cards'])), missing=True)
-            return list(dict.fromkeys(int(value['noteId']) for value in values if value))
-        if name in ('suspend', 'unsuspend'):
-            for id in p['cards']:
-                self.s('cards.get', id=str(id))
-            values = self.unwrap(self.s('cards.setSuspended', ids=self.ids(p['cards']), suspended=False if name == 'unsuspend' else p['suspend']))
-            return None if name == 'unsuspend' else any(value['changed'] for value in values)
-        if name in ('suspended', 'areSuspended'):
-            if name == 'suspended':
-                return self.s('cards.get', id=str(p['card']))['scheduling']['queue'] == 'suspended'
-            ids = [p['card']] if name == 'suspended' else p['cards']
-            values = self.unwrap(self.s('cards.getMany', ids=self.ids(ids)), missing=name != 'suspended')
-            result = [value['scheduling']['queue'] == 'suspended' if value else None for value in values]
-            return result[0] if name == 'suspended' else result
-        if name == 'areDue':
-            result = []
-            cards = self.unwrap(self.s('cards.getMany', ids=self.ids(p['cards'])), missing=True)
-            for id, card in zip(p['cards'], cards):
-                # Anki does not show suspended or buried cards, even new ones.
-                if card and card['scheduling']['queue'] in ('suspended', 'buriedByScheduler', 'buriedByUser'):
-                    result.append(False)
-                elif self.all_pages('cards.search', query='cid:{} is:new'.format(id)):
-                    result.append(True)
-                else:
-                    # Historical queries depend on the latest review, including
-                    # their IndexError when the card has no review history.
-                    date, ivl = self.service.col.db.all('select id/1000.0, ivl from revlog where cid = ?', id)[-1]
-                    result.append(bool(self.all_pages('cards.search', query='cid:{} is:due'.format(id)))
-                                  if ivl >= -1200 else date - ivl <= time.time())
-            return result
-        if name == 'getIntervals':
-            result = []
-            for id in p['cards']:
-                if self.all_pages('cards.search', query='cid:{} is:new'.format(id)):
-                    result.append(0)
-                else:
-                    intervals = self.service.col.db.list('select ivl from revlog where cid = ?', id)
-                    result.append(intervals if p['complete'] else intervals[-1])
-            return result
-        if name in ('getEaseFactors', 'setEaseFactors'):
-            if name == 'getEaseFactors':
-                return [value['scheduling']['sm2EasePermille'] if value else None
-                        for value in self.unwrap(self.s('cards.getMany', ids=self.ids(p['cards'])), missing=True)]
-            result = []
-            for index, id in enumerate(p['cards']):
-                try:
-                    self.s('cards.get', id=str(id))
-                except ApiError as error:
-                    if error.kind != 'notFound':
-                        raise
-                    result.append(False)
-                    continue
-                self.s('advanced.cards.update', cardId=str(id), patch={'sm2EasePermille': p['easeFactors'][index]})
-                result.append(True)
-            return result
-        if name == 'setSpecificValueOfCard':
-            return self.expert_card(p)
-        if name in ('forgetCards', 'setDueDate', 'relearnCards', 'answerCards'):
-            if name == 'forgetCards':
-                self.unwrap(self.s('scheduling.reset', cardIds=self.ids(p['cards'])), missing=True)
-                return None
-            if name == 'setDueDate':
-                self.unwrap(self.s('scheduling.setDueDate', cardIds=self.ids(p['cards']), days=p['days']), missing=True)
-                return True
-            if name == 'relearnCards':
-                for id in p['cards']:
-                    card = self.s('cards.get', id=str(id))
-                    if card['scheduling']['queue'] != 'review' or card['homeDeck']:
-                        raise ApiError('invalidState', 'Relearning requires an unfiltered active review card.')
-                answers = [{'cardId': id, 'ease': 1} for id in p['cards']]
-            else:
-                answers = p['answers']
-            if any(answer['ease'] not in (1, 2, 3, 4) for answer in answers):
-                raise ApiError('invalidParams', 'Invalid ease.')
-            result = []
-            for answer in answers:
-                try:
-                    self.answer_card(answer['cardId'], answer['ease'])
-                    result.append(True)
-                except Exception as error:
-                    # Missing and unanswerable cards fail individually, so one
-                    # suspended or on-screen card cannot abort a partial batch.
-                    if is_missing(error) or name == 'answerCards' and isinstance(error, ApiError) and error.kind == 'invalidState':
-                        result.append(False)
-                    else:
-                        raise
-            return result if name == 'answerCards' else None
-        if name.startswith('model') or name in ('createModel', 'findModelsById', 'findModelsByName', 'updateModelTemplates', 'updateModelStyling', 'findAndReplaceInModels'):
-            return self.model_action(name, p)
-        if name in ('getNumCardsReviewedToday', 'getNumCardsReviewedByDay', 'getCollectionStatsHTML'):
-            if name == 'getNumCardsReviewedToday':
-                return self.s('statistics.getToday')['count']
-            if name == 'getNumCardsReviewedByDay':
-                return [[value['day'], value['count']] for value in self.s('statistics.getReviewDays')]
-            deck = None if p['wholeCollection'] else {'id': str(self.service.col.decks.selected())}
-            return self.s('statistics.getHtml', **({'deck': deck} if deck else {}))['html']
-        if name == 'getLatestReviewID':
-            self.s('decks.create', name=p['deck'])
-            return int(self.s('reviews.getLatestId', deck=self.ref(p['deck']))['id'] or 0)
-        if name in ('cardReviews', 'getReviewsOfCards'):
-            if name == 'cardReviews':
-                self.s('decks.create', name=p['deck'])
-                params = {'deck': self.ref(p['deck']), **({'afterId': str(p['startID'])} if p['startID'] else {})}
-            else:
-                values = self.unwrap(self.s('cards.getMany', ids=self.ids(p['cards'])), missing=True)
-                params = {'cardIds': [value['id'] for value in values if value]}
-            reviews = self.all_pages('reviews.list', **params)
-            if name == 'cardReviews':
-                return [[int(row['id']), int(row['cardId']), row['syncSequence'], review_ease(row['rating']),
-                         self.signed(row['interval']), self.signed(row['previousInterval']), row['factor']['value'], row['elapsedMs'], KINDS.index(row['kind'])] for row in reviews]
-            result = {str(id): [] for id in p['cards']}
-            for row in reviews:
-                result[row['cardId']].append({'id': int(row['id']), 'usn': row['syncSequence'], 'ease': review_ease(row['rating']),
-                                              'ivl': self.signed(row['interval']), 'lastIvl': self.signed(row['previousInterval']), 'factor': row['factor']['value'], 'time': row['elapsedMs'], 'type': KINDS.index(row['kind'])})
-            return result
-        if name == 'insertReviews':
-            values = []
-            for row in p['reviews']:
-                if not isinstance(row, (list, tuple)) or len(row) != 9 or not all(type(value) is int for value in row):
-                    raise ApiError('invalidParams', 'Review rows require nine integers.')
-                id, cid, usn, ease, ivl, last, factor, elapsed, kind = row
-                if not 0 <= ease <= 4 or not 0 <= kind <= 5:
-                    raise ApiError('invalidParams', 'Invalid review rating/kind.')
-                values.append({'id': str(id), 'cardId': str(cid), 'rating': RATINGS[ease - 1] if ease else None,
-                               'interval': interval(ivl), 'previousInterval': interval(last), 'factor': {'encoding': 'unknown', 'value': factor},
-                               'elapsedMs': elapsed, 'kind': KINDS[kind]})
-            if values:
-                self.s('advanced.reviews.import', reviews=values)
-            return None
-        if name == 'importPackage':
-            with open(p['path'], 'rb'):
-                pass
-            self.s('packages.import', path=p['path'])
+        if name == 'setDueDate':
+            self.unwrap(self.s('scheduling.setDueDate', cardIds=self.ids(p['cards']), days=p['days']), missing=True)
             return True
-        if name == 'exportPackage':
+        if name == 'relearnCards':
+            for id in p['cards']:
+                card = self.s('cards.get', id=str(id))
+                if card['scheduling']['queue'] != 'review' or card['homeDeck']:
+                    raise ApiError('invalidState', 'Relearning requires an unfiltered active review card.')
+            answers = [{'cardId': id, 'ease': 1} for id in p['cards']]
+        else:
+            answers = p['answers']
+        if any(answer['ease'] not in (1, 2, 3, 4) for answer in answers):
+            raise ApiError('invalidParams', 'Invalid ease.')
+        result = []
+        for answer in answers:
             try:
-                self.s('packages.export', deck=self.ref(p['deck']), path=p['path'], includeScheduling=p['includeSched'])
-                return True
-            except ApiError as error:
-                if error.kind == 'notFound':
-                    return False
-                raise
-        raise ApiError('methodNotFound', 'Unsupported legacy action: ' + name)
+                self.answer_card(answer['cardId'], answer['ease'])
+                result.append(True)
+            except Exception as error:
+                # Missing and unanswerable cards fail individually, so one
+                # suspended or on-screen card cannot abort a partial batch.
+                if is_missing(error) or name == 'answerCards' and isinstance(error, ApiError) and error.kind == 'invalidState':
+                    result.append(False)
+                else:
+                    raise
+        return result if name == 'answerCards' else None
+
+    @handles('getNumCardsReviewedToday', 'getNumCardsReviewedByDay', 'getCollectionStatsHTML')
+    def review_statistics(self, name, p):
+        if name == 'getNumCardsReviewedToday':
+            return self.s('statistics.getToday')['count']
+        if name == 'getNumCardsReviewedByDay':
+            return [[value['day'], value['count']] for value in self.s('statistics.getReviewDays')]
+        deck = None if p['wholeCollection'] else {'id': str(self.service.col.decks.selected())}
+        return self.s('statistics.getHtml', **({'deck': deck} if deck else {}))['html']
+
+    @handles('getLatestReviewID')
+    def get_latest_review_id(self, name, p):
+        self.s('decks.create', name=p['deck'])
+        return int(self.s('reviews.getLatestId', deck=self.ref(p['deck']))['id'] or 0)
+
+    @handles('cardReviews', 'getReviewsOfCards')
+    def card_reviews(self, name, p):
+        if name == 'cardReviews':
+            self.s('decks.create', name=p['deck'])
+            params = {'deck': self.ref(p['deck']), **({'afterId': str(p['startID'])} if p['startID'] else {})}
+        else:
+            values = self.unwrap(self.s('cards.getMany', ids=self.ids(p['cards'])), missing=True)
+            params = {'cardIds': [value['id'] for value in values if value]}
+        reviews = self.all_pages('reviews.list', **params)
+        if name == 'cardReviews':
+            return [[int(row['id']), int(row['cardId']), row['syncSequence'], review_ease(row['rating']),
+                     self.signed(row['interval']), self.signed(row['previousInterval']), row['factor']['value'], row['elapsedMs'], KINDS.index(row['kind'])] for row in reviews]
+        result = {str(id): [] for id in p['cards']}
+        for row in reviews:
+            result[row['cardId']].append({'id': int(row['id']), 'usn': row['syncSequence'], 'ease': review_ease(row['rating']),
+                                          'ivl': self.signed(row['interval']), 'lastIvl': self.signed(row['previousInterval']), 'factor': row['factor']['value'], 'time': row['elapsedMs'], 'type': KINDS.index(row['kind'])})
+        return result
+
+    @handles('insertReviews')
+    def insert_reviews(self, name, p):
+        values = []
+        for row in p['reviews']:
+            if not isinstance(row, (list, tuple)) or len(row) != 9 or not all(type(value) is int for value in row):
+                raise ApiError('invalidParams', 'Review rows require nine integers.')
+            id, cid, usn, ease, ivl, last, factor, elapsed, kind = row
+            if not 0 <= ease <= 4 or not 0 <= kind <= 5:
+                raise ApiError('invalidParams', 'Invalid review rating/kind.')
+            values.append({'id': str(id), 'cardId': str(cid), 'rating': RATINGS[ease - 1] if ease else None,
+                           'interval': interval(ivl), 'previousInterval': interval(last), 'factor': {'encoding': 'unknown', 'value': factor},
+                           'elapsedMs': elapsed, 'kind': KINDS[kind]})
+        if values:
+            self.s('advanced.reviews.import', reviews=values)
+        return None
+
+    @handles('importPackage')
+    def import_package(self, name, p):
+        with open(p['path'], 'rb'):
+            pass
+        self.s('packages.import', path=p['path'])
+        return True
+
+    @handles('exportPackage')
+    def export_package(self, name, p):
+        try:
+            self.s('packages.export', deck=self.ref(p['deck']), path=p['path'], includeScheduling=p['includeSched'])
+            return True
+        except ApiError as error:
+            if error.kind == 'notFound':
+                return False
+            raise
 
     def signed(self, value):
         return -value['value'] if value['unit'] == 'seconds' else value['value']
@@ -1360,52 +1498,67 @@ class Legacy:
                 raise ApiError('compatibilityError', 'Unsupported preset setting: ' + key)
         return settings
 
-    def model_action(self, name, p):
+    @handles('findModelsById', 'findModelsByName')
+    def find_models(self, name, p):
+        return [self.model(id=id) for id in p['modelIds']] if name == 'findModelsById' else [self.model(name=value) for value in p['modelNames']]
+
+    @handles('createModel')
+    def create_model(self, name, p):
+        if not p['inOrderFields']:
+            raise ApiError('invalidParams', 'Must provide at least one field for inOrderFields')
+        if not p['cardTemplates']:
+            raise ApiError('invalidParams', 'Must provide at least one card for cardTemplates')
+        if self.service.col.models.by_name(p['modelName']) is not None:
+            raise ApiError('conflict', 'Model name already exists')
+        templates = [{'name': template.get('Name', 'Card ' + str(index + 1)), 'questionHtml': template['Front'], 'answerHtml': template['Back']}
+                     for index, template in enumerate(p['cardTemplates'])]
+        # Historical createModel kept Anki's new-model CSS and LaTeX defaults.
+        defaults = self.service.col.models.new(p['modelName'])
+        css = p['css'] if p['css'] is not None else defaults['css']
+        value = self.s('noteTypes.create', name=p['modelName'], fields=[{'name': value} for value in p['inOrderFields']],
+                       templates=templates, kind='cloze' if p['isCloze'] else 'normal', css=css,
+                       latexHeader=defaults['latexPre'], latexFooter=defaults['latexPost'])
+        return self.model(id=value['id'])
+
+    @handles('modelFieldNames', 'modelFieldDescriptions', 'modelFieldFonts',
+             'modelTemplates', 'modelStyling', 'modelFieldsOnTemplates')
+    def model_details(self, name, p):
+        # Names v1 cannot represent are missing models, as in historical lookups.
+        if not isinstance(p['modelName'], str) or not p['modelName']:
+            raise ApiError('notFound', 'model was not found: ' + str(p['modelName']))
+        ref = self.ref(p['modelName'])
+        model = self.s('noteTypes.get', noteType=ref)
+        if name == 'modelFieldNames':
+            return [value['name'] for value in model['fields']]
+        if name == 'modelFieldDescriptions':
+            return [value['description'] for value in model['fields']]
+        if name == 'modelFieldFonts':
+            return {value['name']: {'font': value['fontFamily'], 'size': value['fontSize']} for value in model['fields']}
+        if name == 'modelTemplates':
+            return {value['name']: {'Front': value['questionHtml'], 'Back': value['answerHtml']} for value in model['templates']}
+        if name == 'modelStyling':
+            return {'css': model['css']}
+        return {value['templateName']: [value['questionFields'], [field for field in value['answerFields'] if field not in value['questionFields']]]
+                for value in self.s('noteTypes.getTemplateUsage', noteType=ref)}
+
+    @handles('updateModelStyling')
+    def update_model_styling(self, name, p):
+        self.s('noteTypes.update', noteType=self.ref(p['model']['name']), patch={'css': p['model']['css']})
+        return None
+
+    @handles('findAndReplaceInModels')
+    def find_and_replace_in_models(self, name, p):
+        targets = [new for old, new in [('front', 'question'), ('back', 'answer'), ('css', 'css')] if p[old]]
+        if not targets:
+            return 0
+        return self.s('noteTypes.replaceText', find=p['findText'], replace=p['replaceText'], targets=targets,
+                      **({'noteTypes': [self.ref(p['modelName'])]} if p['modelName'] else {'allNoteTypes': True}))['changedCount']
+
+    @handles('updateModelTemplates', 'modelTemplateRename', 'modelFieldRename',
+             'modelTemplateReposition', 'modelFieldReposition', 'modelTemplateRemove', 'modelFieldRemove',
+             'modelTemplateAdd', 'modelFieldAdd', 'modelFieldSetFont', 'modelFieldSetFontSize', 'modelFieldSetDescription')
+    def edit_model_structure(self, name, p):
         ref = self.ref(p.get('modelName', ''))
-        if name in ('findModelsById', 'findModelsByName'):
-            return [self.model(id=id) for id in p['modelIds']] if name == 'findModelsById' else [self.model(name=value) for value in p['modelNames']]
-        if name == 'createModel':
-            if not p['inOrderFields']:
-                raise ApiError('invalidParams', 'Must provide at least one field for inOrderFields')
-            if not p['cardTemplates']:
-                raise ApiError('invalidParams', 'Must provide at least one card for cardTemplates')
-            if self.service.col.models.by_name(p['modelName']) is not None:
-                raise ApiError('conflict', 'Model name already exists')
-            templates = [{'name': template.get('Name', 'Card ' + str(index + 1)), 'questionHtml': template['Front'], 'answerHtml': template['Back']}
-                         for index, template in enumerate(p['cardTemplates'])]
-            # Historical createModel kept Anki's new-model CSS and LaTeX defaults.
-            defaults = self.service.col.models.new(p['modelName'])
-            css = p['css'] if p['css'] is not None else defaults['css']
-            value = self.s('noteTypes.create', name=p['modelName'], fields=[{'name': value} for value in p['inOrderFields']],
-                           templates=templates, kind='cloze' if p['isCloze'] else 'normal', css=css,
-                           latexHeader=defaults['latexPre'], latexFooter=defaults['latexPost'])
-            return self.model(id=value['id'])
-        if name in ('modelFieldNames', 'modelFieldDescriptions', 'modelFieldFonts', 'modelTemplates', 'modelStyling', 'modelFieldsOnTemplates'):
-            # Names v1 cannot represent are missing models, as in historical lookups.
-            if not isinstance(p['modelName'], str) or not p['modelName']:
-                raise ApiError('notFound', 'model was not found: ' + str(p['modelName']))
-            model = self.s('noteTypes.get', noteType=ref)
-            if name == 'modelFieldNames':
-                return [value['name'] for value in model['fields']]
-            if name == 'modelFieldDescriptions':
-                return [value['description'] for value in model['fields']]
-            if name == 'modelFieldFonts':
-                return {value['name']: {'font': value['fontFamily'], 'size': value['fontSize']} for value in model['fields']}
-            if name == 'modelTemplates':
-                return {value['name']: {'Front': value['questionHtml'], 'Back': value['answerHtml']} for value in model['templates']}
-            if name == 'modelStyling':
-                return {'css': model['css']}
-            return {value['templateName']: [value['questionFields'], [field for field in value['answerFields'] if field not in value['questionFields']]]
-                    for value in self.s('noteTypes.getTemplateUsage', noteType=ref)}
-        if name == 'updateModelStyling':
-            self.s('noteTypes.update', noteType=self.ref(p['model']['name']), patch={'css': p['model']['css']})
-            return None
-        if name == 'findAndReplaceInModels':
-            targets = [new for old, new in [('front', 'question'), ('back', 'answer'), ('css', 'css')] if p[old]]
-            if not targets:
-                return 0
-            return self.s('noteTypes.replaceText', find=p['findText'], replace=p['replaceText'], targets=targets,
-                          **({'noteTypes': [ref]} if p['modelName'] else {'allNoteTypes': True}))['changedCount']
         edits = []
         if name == 'updateModelTemplates':
             ref = self.ref(p['model']['name'])
@@ -1438,12 +1591,10 @@ class Legacy:
                 edits.append({'op': 'addField', 'field': {'name': p['fieldName']}})
             if p['index'] is not None:
                 edits.append({'op': 'moveField', 'name': p['fieldName'], 'index': p['index']})
-        elif name in ('modelFieldSetFont', 'modelFieldSetFontSize', 'modelFieldSetDescription'):
+        else:
             key, source = {'modelFieldSetFont': ('fontFamily', 'font'), 'modelFieldSetFontSize': ('fontSize', 'fontSize'),
                            'modelFieldSetDescription': ('description', 'description')}[name]
             edits = [{'op': 'updateField', 'name': p['fieldName'], 'patch': {key: p[source]}}]
-        else:
-            raise ApiError('methodNotFound', 'Unknown note type action.')
         if edits:
             model = self.model(p.get('modelName', p.get('model', {}).get('name')))
             names = {'field': {value['name'] for value in model['flds']},

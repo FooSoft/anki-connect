@@ -11,7 +11,7 @@ import pytest
 
 from plugin import compat, parse_anki_version
 from plugin.protocol import ApiError, Deferred, Dispatcher, completed
-from tests_api.test_runtime import admitted, call, native
+from tests_api.helpers import call
 from tools.package_addon import build
 
 
@@ -265,7 +265,7 @@ def test_http_stalled_response_times_out(monkeypatch):
         assert client.advance()
         for _ in range(20):
             assert client.advance()
-        assert client.writeBuff
+        assert client.write_buffer
         now[0] = 11
         assert not client.advance()
         assert client.sock is None
@@ -409,7 +409,7 @@ def test_http_body_limits_stream_large_legacy_media_and_reply_with_cors(monkeypa
     peer.shutdown(socket.SHUT_WR)
     transport = SimpleNamespace(fileno=server_socket.fileno, recv=recv,
                                 send=server_socket.send, close=server_socket.close)
-    client = web.WebClient(transport, server.handlerWrapper)
+    client = web.WebClient(transport, server.handle_request)
     total = len(incoming)
     try:
         assert client.advance() and not received

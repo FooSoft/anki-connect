@@ -172,27 +172,29 @@ def register_collection_close(callback):
 
 
 # Releases before 2.1.45 do not count background operations; count this add-on's own.
-_background_ops = [0]
+_background_ops = 0
 
 
 def background_op_count(mw):
     if hasattr(mw, '_increase_background_ops'):
         return mw._background_op_count
-    return _background_ops[0]
+    return _background_ops
 
 
 def increase_background_ops(mw):
+    global _background_ops
     if hasattr(mw, '_increase_background_ops'):
         mw._increase_background_ops()
     else:
-        _background_ops[0] += 1
+        _background_ops += 1
 
 
 def decrease_background_ops(mw):
+    global _background_ops
     if hasattr(mw, '_decrease_background_ops'):
         mw._decrease_background_ops()
     else:
-        _background_ops[0] -= 1
+        _background_ops -= 1
 
 
 def collection_thread_bound():
@@ -1478,7 +1480,11 @@ def collection_class():
 
 
 def install_backports():
-    """Add modern collection methods to releases that lack them, never replacing native ones."""
+    """Add modern collection methods to releases that lack them, never replacing native ones.
+
+    This patches Anki's classes and modules for the whole process, so other add-ons
+    see the additions too. Each backport must keep the modern native signature.
+    """
     import importlib.util
     for path, methods in BACKPORTS.items():
         module, name = path.rsplit('.', 1)

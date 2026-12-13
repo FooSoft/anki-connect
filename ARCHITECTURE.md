@@ -13,7 +13,7 @@ default. The canonical contract is [API_V1.md](API_V1.md) and
 | `plugin/runtime.py` | Qt admission, collection/session pins, serialized native work, completion notifications, ordered commands and tokens/cursors. |
 | `plugin/services.py` | Native collection, scheduler, note-type, preset, media, package, statistics and undo services. |
 | `plugin/gui.py` | Browser, editor, reviewer, import, profile and sync adapters on Qt's main thread. |
-| `plugin/legacy.py` | Argument translation, result projection, compatibility failures and attachment orchestration. |
+| `plugin/legacy.py` | Per-action handlers registered with `@handles`, argument translation, result projection, compatibility failures and attachment orchestration. |
 | `plugin/media.py` | Request-owned media backups, rollback and interrupted-request recovery. |
 | `plugin/contract.py` | Generated bundled schema and legacy target map. |
 | `plugin/edit.py` | Custom note editor and session-local history. |
@@ -29,6 +29,14 @@ features are reported as capabilities: `runtime.py` maps methods to native paths
 and `compat.FEATURES`, so `api.describe` lists the reason and calls fail with
 `unsupportedCapability` rather than emulating absent Anki behavior. Hooks that a
 release lacks are skipped without fake substitutes.
+
+The exception is `compat.install_backports()`, which runs when the add-on is
+imported. On releases before 2.1.45 it adds modern method and module names
+(`Collection.get_note`, `anki.errors.NotFoundError`, ...) to Anki's own classes
+and modules so services can use one spelling. These additions are process-wide
+and visible to other add-ons. They only fill names that are missing, never replace
+native attributes, and keep the modern signatures. Native requirements in
+`runtime.py` may therefore name a backported method.
 
 `tools/anki_matrix.json` lists every Anki GitHub release from 2.1.15 with pinned
 dependencies; `tools/update_anki_matrix.py` regenerates it. `tools/anki_env.py`

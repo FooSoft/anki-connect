@@ -11,7 +11,9 @@ JOURNAL_DIRECTORY = '.anki-connect-media-journal'
 
 
 class MediaTransaction:
+    # Journals owned by transactions in this process; recovery leaves them alone.
     _active = set()
+
     def __init__(self, service):
         self.service = service
         self.media = Path(service.col.media.dir())
@@ -27,7 +29,7 @@ class MediaTransaction:
         try:
             self.persist()
         except BaseException:
-            self._active.discard(self.path)
+            self.release()
             raise
 
     def persist(self):
@@ -69,13 +71,17 @@ class MediaTransaction:
             self.persist()
         return actual
 
+    def release(self):
+        """Give up ownership without restoring, leaving the journal to the next recovery."""
+        self._active.discard(self.path)
+
     def commit(self):
         self.committed = True
         try:
             self.persist()
             shutil.rmtree(self.path)
         finally:
-            self._active.discard(self.path)
+            self.release()
 
     def rollback(self):
         try:
@@ -84,7 +90,7 @@ class MediaTransaction:
                 shutil.rmtree(self.path)
             return failures
         finally:
-            self._active.discard(self.path)
+            self.release()
 
     @staticmethod
     def restore(service, directory, entries, interrupted=False):

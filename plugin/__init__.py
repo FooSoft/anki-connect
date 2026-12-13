@@ -81,12 +81,14 @@ class AnkiConnect:
         self.runtime = Runtime(self)
         self.server = web.WebServer(self.handler_async, self.runtime.dispatcher.request)
 
-    def initLogging(self):
+    def init_logging(self):
         path = util.setting('apiLogPath')
         if path is not None:
-            self.log = open(path, 'w')
+            # Each Anki start replaces the previous log. The file stays open for the
+            # process lifetime and log_event flushes every entry.
+            self.log = open(path, 'w', encoding='utf-8')
 
-    def logEvent(self, name, data):
+    def log_event(self, name, data):
         if self.log:
             # Logging must never interrupt the reply callbacks that follow it.
             try:
@@ -95,7 +97,7 @@ class AnkiConnect:
             except Exception as error:
                 print('AnkiConnect: failed to log {}: {}'.format(name, error))
 
-    def startWebServer(self):
+    def start_web_server(self):
         try:
             self.server.listen()
             self.timer = QTimer()
@@ -179,13 +181,14 @@ class AnkiConnect:
         if not editors:
             return None
         pending = Deferred()
-        remaining = [len(editors)]
+        remaining = len(editors)
         deadline = time.monotonic() + LEGACY_WAIT_SECONDS
         def settled():
             # From 2.1.45 editors write typed fields through a background update_note op.
-            return remaining[0] == 0 and not compat.background_op_count(self.window())
+            return remaining == 0 and not compat.background_op_count(self.window())
         def saved():
-            remaining[0] -= 1
+            nonlocal remaining
+            remaining -= 1
             if settled():
                 pending.resolve(None)
         def check():
@@ -252,10 +255,10 @@ class AnkiConnect:
 
     def handler_async(self, request, barrier=False, depth=0):
         if self.log:
-            self.logEvent('request', {**request, 'key': '***'} if isinstance(request, dict) and 'key' in request else request)
+            self.log_event('request', {**request, 'key': '***'} if isinstance(request, dict) and 'key' in request else request)
         reply = self.dispatch_legacy(request, barrier, depth)
         if self.log:
-            reply.then(lambda source: self.logEvent('reply', source.value))
+            reply.then(lambda source: self.log_event('reply', source.value))
         return reply
 
     def dispatch_legacy(self, request, barrier, depth, waited=False, saved=False):
@@ -747,10 +750,17 @@ class AnkiConnect:
     @util.api()
     def apiReflect(self, scopes=None, actions=None): ...
 
-if __name__ != "plugin":
+def start():
+    """Register with Anki and start serving; Anki calls this by importing the add-on."""
     if Edit is not None:
         Edit.register_with_anki()
-    ac = AnkiConnect()
-    ac.runtime.register_hooks()
-    ac.initLogging()
-    ac.startWebServer()
+    instance = AnkiConnect()
+    instance.runtime.register_hooks()
+    instance.init_logging()
+    instance.start_web_server()
+    return instance
+
+
+# Anki imports add-ons under their folder name; the test suite imports this package as "plugin".
+if __name__ != "plugin":
+    ac = start()

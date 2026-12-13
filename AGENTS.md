@@ -50,7 +50,8 @@ documenting a change.
   names and parameter names. They are part of the external API.
 - Add new v1 methods to the source schema and shared adapters, then regenerate
   `plugin/contract.py`. Legacy actions are `@util.api()` signature declarations
-  executed by `Legacy.dispatch`; preserve their binding and the dispatcher rules.
+  in `plugin/__init__.py`, each run by a `@handles(...)` method in `plugin/legacy.py`
+  that `Legacy.dispatch` looks up; preserve their binding and the dispatcher rules.
 - Add API guide documentation with request/result examples and behavior tests for
   new or changed API features, following the contribution guidance in README.
 - Keep GUI access and request admission on Qt's main thread. Use Anki's

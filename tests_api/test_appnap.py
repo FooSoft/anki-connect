@@ -27,7 +27,7 @@ def test_suppression_follows_listener_start(startup, monkeypatch):
     monkeypatch.setattr(plugin, 'macos_helper', SimpleNamespace(
         disable_appnap=lambda: events.append('disable_appnap'),
     ))
-    owner.startWebServer()
+    owner.start_web_server()
     assert events == ['listen', 'connect', ('timer', 25), 'disable_appnap']
     assert owner.timer is not None
 
@@ -35,7 +35,7 @@ def test_suppression_follows_listener_start(startup, monkeypatch):
 def test_startup_without_macos_helper(startup, monkeypatch):
     owner, events = startup
     monkeypatch.setattr(plugin, 'macos_helper', None)
-    owner.startWebServer()
+    owner.start_web_server()
     assert events == ['listen', 'connect', ('timer', 25)]
 
 
@@ -49,7 +49,7 @@ def test_failed_listener_does_not_suppress_appnap(startup, monkeypatch):
     monkeypatch.setattr(plugin, 'macos_helper', SimpleNamespace(
         disable_appnap=lambda: pytest.fail('suppression without a listener'),
     ))
-    owner.startWebServer()
+    owner.start_web_server()
     assert events == [('error', 'address already in use')]
     assert owner.timer is None
 
@@ -61,7 +61,7 @@ def test_helper_failure_keeps_listener_running(startup, monkeypatch, capsys):
         raise RuntimeError('native helper unavailable')
 
     monkeypatch.setattr(plugin, 'macos_helper', SimpleNamespace(disable_appnap=fail))
-    owner.startWebServer()
+    owner.start_web_server()
     assert events == ['listen', 'connect', ('timer', 25)]
     assert owner.timer is not None
     assert 'failed to disable App Nap: native helper unavailable' in capsys.readouterr().out

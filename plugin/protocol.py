@@ -22,6 +22,7 @@ def epoch_seconds(text):
 
 
 class ApiError(Exception):
+    """An expected v1 failure; ``kind`` names an entry in the schema's x-errors."""
     def __init__(self, kind, message, details=None):
         super().__init__(message)
         self.kind = kind
@@ -53,8 +54,15 @@ class Deferred:
             return
         self.done, self.value, self.error = True, value, error
         callbacks, self.callbacks = self.callbacks, []
+        # A failing callback must not leave later ones, such as reply writers, waiting forever.
+        failure = None
         for callback in callbacks:
-            callback(self)
+            try:
+                callback(self)
+            except Exception as exception:
+                failure = failure or exception
+        if failure is not None:
+            raise failure
 
     def then(self, callback):
         if self.done:
@@ -89,15 +97,16 @@ def completed(value=None, error=None):
 
 def settle(items):
     """Collect independent replies, preserving their request order."""
-    result = Deferred()
-    values = [None] * len(items)
-    remaining = [len(items)]
     if not items:
         return completed([])
+    result = Deferred()
+    values = [None] * len(items)
+    remaining = len(items)
     def finish(index, source):
+        nonlocal remaining
         values[index] = source.value
-        remaining[0] -= 1
-        if not remaining[0]:
+        remaining -= 1
+        if not remaining:
             result.resolve(values)
     for index, item in enumerate(items):
         item.then(lambda source, index=index: finish(index, source))
@@ -105,12 +114,20 @@ def settle(items):
 
 
 class Operations:
+    """Tracks asynchronous operations that clients poll with operations.get or cancel."""
     def __init__(self, schedule, now=time.time):
         self.schedule = schedule
         self.now = now
         self.records = {}
         self.completions = {}
         self.cancellations = {}
+        self.result_validators = {}
+
+    def result_validator(self, method):
+        if method not in self.result_validators:
+            meta = SCHEMA['x-methods'][method]
+            self.result_validators[method] = validator({**SCHEMA, 'oneOf': [meta.get('operationResult', meta['result'])]})
+        return self.result_validators[method]
 
     def prune(self):
         limit = SCHEMA['x-limits']
@@ -137,9 +154,7 @@ class Operations:
         future = self.completions[key] = Deferred()
         def finish(source):
             if not source.error and method in SCHEMA['x-methods']:
-                meta = SCHEMA['x-methods'][method]
-                schema = meta.get('operationResult', meta['result'])
-                if not validator({**SCHEMA, 'oneOf': [schema]}).is_valid(source.value):
+                if not self.result_validator(method).is_valid(source.value):
                     source = completed(error=ApiError('internalError', 'Operation produced an invalid result.'))
             record = self.records[key]
             record.update(updatedAt=timestamp(self.now()), cancellable=False)
@@ -185,6 +200,7 @@ class Operations:
 
 
 class Dispatcher:
+    """Validates JSON-RPC 2.0 requests against the v1 schema and forwards them to the runtime."""
     def __init__(self, runtime):
         self.runtime = runtime
         self.validators = {name: validator({**SCHEMA, 'oneOf': [meta['params']]})
@@ -222,7 +238,7 @@ class Dispatcher:
         def log(error=None):
             owner = getattr(self.runtime, 'owner', None)
             if owner:
-                owner.logEvent('rpc', {'method': request.get('method') if isinstance(request, dict) else None,
+                owner.log_event('rpc', {'method': request.get('method') if isinstance(request, dict) else None,
                                       'id': request_id, 'durationMs': round((time.monotonic() - started) * 1000),
                                       'error': error.kind if isinstance(error, ApiError) else 'internalError' if error else None})
         try:
