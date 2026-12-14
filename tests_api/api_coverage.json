@@ -1028,6 +1028,15 @@
     },
     {
       "source": "tests_api/test_compatibility.py",
+      "case": "test_statistics_get_today_due_day_matches_cards_get_due_day",
+      "layer": "native-service",
+      "outcome": "success",
+      "v1": ["cards.get", "notes.create", "scheduling.setDueDate", "statistics.getToday"],
+      "legacy": [],
+      "notes": "Real disposable collection; dueDay equals cards.get's due.day for a card set due today, and is 3 less for one due in 3 days."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
       "case": "test_v1_media_storage_completion_and_native_files",
       "layer": "native-service",
       "outcome": "success",

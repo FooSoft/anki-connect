@@ -451,6 +451,16 @@ def test_v1_integrity_stats_and_latest_review(native):
     assert service.col.note_count() == 1
 
 
+def test_statistics_get_today_due_day_matches_cards_get_due_day(native):
+    owner, service = native
+    created = call(service, 'notes.create', **note_input('due day'))
+    card = created['cardIds'][0]
+    due_day = call(service, 'statistics.getToday')['dueDay']
+    call(service, 'scheduling.setDueDate', cardIds=[card], days='0')
+    assert call(service, 'cards.get', id=card)['scheduling']['due']['day'] == due_day
+    call(service, 'scheduling.setDueDate', cardIds=[card], days='3')
+    assert call(service, 'cards.get', id=card)['scheduling']['due']['day'] == due_day + 3
+
 
 def test_statistics_summaries_follow_native_review_kinds(native):
     """Native summaries from 2.1.56 and the raw-row port before it agree on the same history."""

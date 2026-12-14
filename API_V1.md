@@ -6274,6 +6274,7 @@ Exactly one variant below.
 | --- | --- | --- | --- |
 | `count` | integer | Yes | Minimum: 0. |
 | `day` | string | Yes | Format: `date`. |
+| `dueDay` | integer | Yes | — |
 | `nextDayAt` | [Timestamp](#type-timestamp) | Yes | — |
 
 <a id="type-reviewday"></a>

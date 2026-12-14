@@ -1187,7 +1187,7 @@ class Services:
     def statistics_getToday(self):
         graphs = compat.graphs(self.col, '')
         cutoff = compat.day_cutoff(self.col)
-        return {'count': graphs.today.answer_count, 'day': scheduler_day(cutoff).isoformat(), 'nextDayAt': timestamp(cutoff)}
+        return {'count': graphs.today.answer_count, 'day': scheduler_day(cutoff).isoformat(), 'dueDay': self.col.sched.today, 'nextDayAt': timestamp(cutoff)}
 
     def statistics_getReviewDays(self):
         graphs = compat.graphs(self.col, '')
