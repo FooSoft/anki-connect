@@ -19,16 +19,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 # Each scenario runs in a fresh process/profile to isolate Qt WebEngine teardown.
 scenario = sys.argv[1] if len(sys.argv) > 1 else 'all'
 scenarios = ['editors', 'browser', 'browser-startup', 'custom', 'reviewer', 'imports', 'profiles', 'colpkg', 'obsidian', 'mining-clients', 'exit', 'legacy-exit']
+# A scenario exits with this status when an upstream race leaves Anki unusable.
+RETRY_EXIT = 75
 if scenario == 'all':
     import subprocess
     failures = []
     for item in scenarios:
-        print('Running GUI scenario: ' + item, flush=True)
-        try:
-            code = subprocess.run([sys.executable, __file__, item], timeout=90).returncode
-        except subprocess.TimeoutExpired:
-            code = 1
-            print('GUI scenario timed out: ' + item, flush=True)
+        for attempt in range(2):
+            print('Running GUI scenario: ' + item, flush=True)
+            try:
+                code = subprocess.run([sys.executable, __file__, item], timeout=90).returncode
+            except subprocess.TimeoutExpired:
+                code = 1
+                print('GUI scenario timed out: ' + item, flush=True)
+            if code != RETRY_EXIT or attempt:
+                break
+            print('Retrying GUI scenario after a known upstream race: ' + item, flush=True)
         if code:
             print('GUI scenario failed: %s (exit %d)' % (item, code), flush=True)
             failures.append(item)
@@ -91,24 +97,6 @@ if not hasattr(ProfileManager, 'set_check_for_addon_updates'):
     # Earlier releases check add-on updates daily, without a setting. From 2.1.66
     # the application update check follows as on_done, unconditionally in 23.10-24.6.
     aqt.main.AnkiQt.maybe_check_for_addon_updates = lambda *args, **kwargs: None
-unhandled = []
-def error_dialog(text, *args, **kwargs):
-    """Record errors Anki would report in a dialog. Before 25.02, its stderr handler
-    and operation failures open modal dialogs, stalling the scenario until killed."""
-    if 'wasyncore.py' in text and 'Bad file descriptor' in text:
-        # Anki's waitress media server can die in select() (Pylons/waitress#468).
-        # Web views stop loading assets, which later GUI waits would report.
-        print('KNOWN UPSTREAM RACE: Anki media server select() failed', flush=True)
-        return
-    unhandled.append(RuntimeError(text))
-    print('UNHANDLED GUI ERROR DIALOG:', text, flush=True)
-import aqt.errors
-for name in ('showText', 'showWarning'):
-    if hasattr(aqt.errors, name):
-        setattr(aqt.errors, name, error_dialog)
-app = aqt._run(['anki', '-b', str(base), '-p', 'User 1', '-l', 'en'], exec=False)
-
-
 def finish(code):
     # os._exit skips Anki's teardown, which would orphan mpv and leave the profile.
     import shutil
@@ -132,6 +120,25 @@ def finish(code):
     os._exit(code)
 
 
+unhandled = []
+def error_dialog(text, *args, **kwargs):
+    """Record errors Anki would report in a dialog. Before 25.02, its stderr handler
+    and operation failures open modal dialogs, stalling the scenario until killed."""
+    if 'wasyncore.py' in text and 'Bad file descriptor' in text:
+        # Anki's waitress media server can die in select() (Pylons/waitress#468, fixed
+        # only after the waitress releases Anki pins). Web views then stop loading
+        # assets and cannot recover, so end now and let the runner retry the scenario.
+        print('KNOWN UPSTREAM RACE: Anki media server select() failed; exiting for retry', flush=True)
+        finish(RETRY_EXIT)
+    unhandled.append(RuntimeError(text))
+    print('UNHANDLED GUI ERROR DIALOG:', text, flush=True)
+import aqt.errors
+for name in ('showText', 'showWarning'):
+    if hasattr(aqt.errors, name):
+        setattr(aqt.errors, name, error_dialog)
+app = aqt._run(['anki', '-b', str(base), '-p', 'User 1', '-l', 'en'], exec=False)
+
+
 from plugin import AnkiConnect, Edit
 from plugin.protocol import Deferred
 owner = AnkiConnect()
@@ -139,11 +146,16 @@ if Edit is not None:
     Edit.register_with_anki()
 owner.runtime.register_hooks()
 def upstream_race(error, traceback):
-    """Anki 23.10+ measures the bottom bar while leaving review, racing its re-render."""
+    """From 2.1.57 Anki measures the bottom bar while leaving review, racing its re-render.
+    The missing height fails in animate_height or, while 2.1.57-2.1.66 animate it, in the
+    animation's finished callback."""
     import traceback as tb
     frames = tb.extract_tb(traceback)
-    return (isinstance(error, TypeError) and frames and frames[-1].name == 'animate_height'
-            and frames[-1].filename.replace('\\', '/').endswith('aqt/toolbar.py'))
+    if not (isinstance(error, TypeError) and frames
+            and frames[-1].filename.replace('\\', '/').endswith('aqt/toolbar.py')):
+        return False
+    last = frames[-1]
+    return last.name == 'animate_height' or (last.name == '<lambda>' and 'setFixedHeight' in (last.line or ''))
 def exception_hook(kind, error, traceback):
     import traceback as tb
     if upstream_race(error, traceback):
