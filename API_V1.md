@@ -5041,7 +5041,7 @@ string. Pattern: `^[1-9][0-9]{0,18}$`. Positive signed int64 in decimal; additio
 
 | Property | Type | Required | Details |
 | --- | --- | --- | --- |
-| `id` | [EntityId](#type-entityid) | Yes | — |
+| `id` | [EntityId](#type-entityid) | No | — |
 | `name` | string | Yes | Minimum length: 1. |
 
 <a id="type-error"></a>
