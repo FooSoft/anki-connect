@@ -1342,7 +1342,9 @@ class Legacy:
         else:
             values = self.unwrap(self.s('cards.getMany', ids=self.ids(p['cards'])), missing=True)
             params = {'cardIds': [value['id'] for value in values if value]}
-        reviews = self.all_pages('reviews.list', **params)
+        # Legacy replies hold the whole history. Paging would validate every card ID
+        # again for each page, and a long read could outlive its cursor.
+        reviews = [self.service.review_record(id) for id in self.service.review_ids(**params)]
         if name == 'cardReviews':
             return [[int(row['id']), int(row['cardId']), row['syncSequence'], review_ease(row['rating']),
                      self.signed(row['interval']), self.signed(row['previousInterval']), row['factor']['value'], row['elapsedMs'], KINDS.index(row['kind'])] for row in reviews]

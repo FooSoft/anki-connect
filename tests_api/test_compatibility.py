@@ -1304,3 +1304,22 @@ def test_tags_containing_spaces_are_split_as_anki_stores_them(native):
     assert tags(1) == ['a', 'b', 'e', 'f']
     assert old(native, 'replaceTags', notes=[int(ids[2])], tag_to_replace='a b', replace_with_tag='g') is None
     assert tags(2) == ['e', 'f', 'g']
+
+
+def test_legacy_review_history_does_not_depend_on_page_cursors(native, monkeypatch):
+    from plugin import runtime
+    owner, service = native
+    cards = [service.col.get_note(old(native, 'addNote', note=legacy_note(front))).card_ids()[0]
+             for front in ('first', 'second', 'unreviewed')]
+    # More rows than one reviews.list page, interleaved between two cards.
+    rows = [[1700000000000 + index, cards[index % 2], -1, 3, 4, -60, 2500, 500, 1] for index in range(250)]
+    old(native, 'insertReviews', reviews=rows)
+    # Cursors that expire at once stand in for a read that outlasts them.
+    monkeypatch.setattr(runtime, 'SNAPSHOT_SECONDS', -1)
+    assert old(native, 'cardReviews', deck='Default', startID=rows[0][0]) == rows[1:]
+    grouped = old(native, 'getReviewsOfCards', cards=[*cards, 999])
+    for offset, card in enumerate(cards[:2]):
+        assert [row['id'] for row in grouped[str(card)]] == [row[0] for row in rows[offset::2]]
+    assert grouped[str(cards[0])][0] == {'id': rows[0][0], 'usn': -1, 'ease': 3, 'ivl': 4, 'lastIvl': -60,
+                                         'factor': 2500, 'time': 500, 'type': 1}
+    assert grouped[str(cards[2])] == grouped['999'] == []

@@ -1118,6 +1118,19 @@
     },
     {
       "source": "tests_api/test_compatibility.py",
+      "case": "test_legacy_review_history_does_not_depend_on_page_cursors",
+      "layer": "legacy-forwarder",
+      "outcome": "success",
+      "v1": [],
+      "legacy": [
+        "cardReviews",
+        "getReviewsOfCards",
+        "insertReviews"
+      ],
+      "notes": "Real disposable collection; both actions return 250 interleaved reviews in ID order, more than one v1 page, while page cursors expire at once. Unreviewed and missing cards have empty histories. The expired cursor stands in for a slow read; response time is not asserted. Legacy calls bind the public signature but bypass HTTP and the public dispatcher."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
       "case": "test_legacy_scoped_duplicate_checks_skip_native_cloze_validation",
       "layer": "legacy-forwarder",
       "outcome": "success",
