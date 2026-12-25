@@ -2599,6 +2599,9 @@
           "type": "string",
           "format": "date"
         },
+        "dayNumber": {
+          "type": "integer"
+        },
         "nextDayAt": {
           "$ref": "#/$defs/Timestamp"
         }

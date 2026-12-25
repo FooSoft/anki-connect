@@ -6274,6 +6274,7 @@ Exactly one variant below.
 | --- | --- | --- | --- |
 | `count` | integer | Yes | Minimum: 0. |
 | `day` | string | Yes | Format: `date`. |
+| `dayNumber` | integer | No | Scheduler day number of today. A card whose `due` has `kind: "day"` falls `due.day − dayNumber` days from today. |
 | `nextDayAt` | [Timestamp](#type-timestamp) | Yes | — |
 
 <a id="type-reviewday"></a>
@@ -6377,6 +6378,10 @@ Exactly one variant below. Cards in a filtered deck whose native due was
 replaced by the filtered build order report that order as `position` (0 for the
 first card the deck gathered), regardless of queue; their home-deck due returns
 once the filtered deck is emptied.
+
+In the `day` variant, `day` is a scheduler day number: days since the
+collection was created, in Anki's scheduler days. Compare it with
+`statistics.getToday`'s `dayNumber`.
 
 ```json
 {

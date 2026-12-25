@@ -33,7 +33,7 @@ PYTHON37 = {
 # bundled. The Linux 3.7 standalone build statically exports an old Xlib that crashes
 # Qt's X11 probes, so Linux takes both from locked conda-forge environments.
 MICROMAMBA = ('https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-linux-64',
-              '701f39c06f8e6a670a0e186c8479b9e5c0502a2f0cda6cef65d83bdd2875e8bd')
+              '443d1d661dae658b6759b11202ab3f914678e4a0fff571d27c0d574182d1b520')
 CONDA_PYTHON_LOCKS = {'3.6': ROOT / 'tools' / 'python36-linux-64.lock',
                       '3.7': ROOT / 'tools' / 'python37-linux-64.lock'}
 
