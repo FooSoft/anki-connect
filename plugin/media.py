@@ -38,7 +38,7 @@ class MediaTransaction:
         pending.replace(self.path / 'manifest.json')
 
     def install(self, filename, data, skip=None, collision='replace'):
-        filename = self.service.media_filename(filename)
+        filename = self.service.stored_media_filename(filename)
         if skip and hashlib.new(skip['algorithm'], data).hexdigest() == skip['digest']:
             return None
         target = self.media / filename

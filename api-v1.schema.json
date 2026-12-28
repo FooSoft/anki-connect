@@ -14247,6 +14247,7 @@
         "editorConflict",
         "internalError",
         "invalidParams",
+        "notFound",
         "staleSession"
       ],
       "notes": "Exactly one selector: noteIds or allNotes=true. Never interpret an omitted selector as all notes."
@@ -15320,7 +15321,7 @@
         "notFound",
         "staleSession"
       ],
-      "notes": "Reject traversal and path separators in filename. Validate strict base64 and source types before acquisition. Skip comparison is against incoming bytes and never deletes an existing file. Replacement is explicit and not collection-undoable.",
+      "notes": "Reject traversal and path separators in filename. Validate strict base64 and source types before acquisition. Skip comparison is against incoming bytes and never deletes an existing file. Collisions are checked against the name Anki stores, which removes control characters, suffixes Windows device names and trailing dots or spaces, truncates to 120 bytes and, from Anki 26.5, lowercases; the result reports that name. Replacement is explicit and not collection-undoable.",
       "operationResult": {
         "$ref": "#/$defs/media_store_OperationResult"
       }

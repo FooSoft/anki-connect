@@ -167,7 +167,8 @@ class History:
         return get_note_by_note_id(self.note_ids[-1])
 
     def remove_invalid_notes(self):
-        self.note_ids = filter_valid_note_ids(self.note_ids)
+        valid = set(filter_valid_note_ids(self.note_ids))
+        self.note_ids = [note_id for note_id in self.note_ids if note_id in valid]
 
 history = History()
 
@@ -315,7 +316,7 @@ class Edit(aqt.editcurrent.EditCurrent):
             try:
                 self.note = history.get_last_note()
             except IndexError:
-                self.cleanup()
+                self._saveAndClose()
                 return
 
         self.show_note(self.note)

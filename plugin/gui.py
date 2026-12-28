@@ -135,6 +135,14 @@ class Gui:
         # Chromium 69 of Anki 2.1.15 lacks globalThis and the ?? operator.
         slot = 'window[' + json.dumps(key) + ']'
         script = '(async () => { ' + code + ' })().then(value => { ' + slot + ' = {value}; }, error => { ' + slot + ' = {error: String(error)}; });'
+        def web_call(name, *args):
+            # Editor cleanup clears editor.web, and Qt deletes the webview after closing.
+            try:
+                getattr(editor.web, name)(*args)
+                return True
+            except (AttributeError, RuntimeError):
+                result.resolve(error=ApiError('notFound', 'Editor closed.'))
+                return False
         def poll():
             if result.done:
                 return
@@ -146,23 +154,25 @@ class Gui:
                 return
             def checked(value):
                 nonlocal launched
+                if result.done:
+                    return
                 if not launched:
                     if value:
                         launched = True
-                        editor.web.eval(script)
+                        if not web_call('eval', script):
+                            return
                     QTimer.singleShot(20, poll)
                 elif value is None:
                     QTimer.singleShot(20, poll)
                 elif 'error' in value:
                     result.resolve(error=ApiError('ioError', value['error']))
                 else:
-                    editor.web.eval('delete ' + slot + ';')
+                    web_call('eval', 'delete ' + slot + ';')
                     result.resolve(value.get('value'))
-            try:
-                probe = ready if not launched else '(' + slot + ' === undefined ? null : ' + slot + ')'
-                editor.web.evalWithCallback(probe, checked)
-            except RuntimeError:
-                result.resolve(error=ApiError('notFound', 'Editor closed.'))
+            probe = ready if not launched else '(' + slot + ' === undefined ? null : ' + slot + ')'
+            web_call('evalWithCallback', probe, checked)
+        # Webviews drop callbacks once deleted, so the timeout cannot rely on poll alone.
+        QTimer.singleShot(15000, lambda: result.resolve(error=ApiError('ioError', 'Editor did not respond.')))
         poll()
         return result
 

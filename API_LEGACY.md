@@ -95,7 +95,8 @@ that value as the request body's `key`. A null or empty key disables authenticat
 `requestPermission` is exempt; its returned
 `requireApikey` indicates whether a key is required, but it never returns the key.
 Origin checks apply separately using the configured origin lists. When `apiLogPath`
-is set, each legacy request and reply is logged as before, with `key` redacted.
+is set, each legacy request and reply is logged as before, with `key` redacted,
+including in nested `multi` actions.
 
 For versions 5 and 6, successful requests return `{"result":...,"error":null}`.
 Failures return `{"result":null,"error":"message"}`. Error messages are strings;
@@ -968,7 +969,7 @@ Gets the configuration group object for the given deck.
 
 **Parameters:** `getDeckConfig(deck)`
 
-**Returns:** Legacy preset dictionary or false.
+**Returns:** Legacy preset dictionary, the deck dictionary for a filtered deck, or false.
 
 **Completion:** completed.
 
@@ -1310,7 +1311,7 @@ The custom editor's card preview closes when its note or cards are deleted elsew
 
 ### `guiAddNoteSetData`
 
-Update a visible Add draft. Fields and tags replace supplied values by default; `append=true` concatenates field text and unions tags. Deck and note type always replace. Inline media follows the note media rules below.
+Update a visible Add draft. Fields and tags replace supplied values by default; `append=true` concatenates field text and unions tags. Deck and note type always replace. Inline media follows the note media rules below; references for attachment fields absent from `fields` append to the draft's current text in either mode.
 
 **Parameters:** `guiAddNoteSetData(note, append=False)`
 
@@ -3667,7 +3668,7 @@ Return the latest matching review ID in Unix milliseconds, or `0` when the deck 
 
 **Completion:** completed.
 
-**Behavior:** no read-side deck creation.
+**Behavior:** creating a missing deck is the only write.
 
 **v1 equivalent:** [reviews.getLatestId](API_V1.md#reviewsgetlatestid).
 

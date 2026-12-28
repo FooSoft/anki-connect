@@ -1,5 +1,6 @@
 """Regressions at native, GUI admission, transport, and installation boundaries."""
 import base64
+import hashlib
 import json
 import shutil
 import socket
@@ -86,6 +87,17 @@ def test_invalid_rpc_id_returns_null_without_execution(request_id):
     reply = dispatcher.request({'jsonrpc': '2.0', 'id': request_id, 'method': 'decks.list'}).value
     assert reply['id'] is None and reply['error']['code'] == -32600
     assert not calls
+
+
+@pytest.mark.parametrize('payload', [[], [{'jsonrpc': '2.0', 'id': 1, 'method': 'decks.list'}] * 101,
+                                     {'jsonrpc': '2.0', 'id': 1, 'method': 'decks.list', 'extra': True},
+                                     {'jsonrpc': '1.0', 'id': 1, 'method': 'decks.list'},
+                                     {'jsonrpc': '2.0', 'id': 1, 'method': ''}])
+def test_malformed_rpc_requests_are_rejected_without_execution(payload):
+    calls = []
+    dispatcher = Dispatcher(SimpleNamespace(invoke=lambda *args: calls.append(args)))
+    reply = dispatcher.request(payload).value
+    assert reply['error']['code'] == -32600 and not calls
 
 
 def test_nested_rpc_batch_is_rejected_without_executing_nested_commands():
@@ -177,6 +189,77 @@ def test_sync_reports_media_syncer_failures_before_23_10(admitted, monkeypatch, 
         assert pending.error.kind == kind
     else:
         assert pending.value == {'collectionComplete': True, 'mediaComplete': True}
+
+
+@pytest.mark.parametrize('required,index,expected', [
+    ('FULL_SYNC', 0, True), ('FULL_SYNC', 1, False), ('FULL_SYNC', 2, None),
+    ('FULL_DOWNLOAD', 0, False), ('FULL_UPLOAD', 1, None)])
+def test_sync_full_sync_choice_replaces_the_chosen_side_or_cancels(admitted, monkeypatch, required, index, expected):
+    """Controlled full-sync choice; the native full upload/download is replaced."""
+    import aqt
+    owner, service, drain, work, notifications = admitted
+    reason = owner.runtime.capability_reason('collection.sync', service.col)
+    if reason:
+        pytest.skip(reason)
+    from anki.sync import SyncAuth, SyncOutput
+    output = SyncOutput(required=getattr(SyncOutput, required))
+    monkeypatch.setattr(service.col, 'sync_collection', lambda auth, *media: output)
+    aqt.mw.pm.sync_auth = lambda: SyncAuth()
+    aqt.mw.pm.media_syncing_enabled = lambda: False
+    aqt.mw.pm.set_host_number = lambda value: None
+    aqt.mw._refresh_after_sync = lambda: notifications.append('refreshed')
+    aqt.mw.taskman.with_progress = aqt.mw.taskman.run_in_background
+    offered, replaced = [], []
+    def ask_user(text, callback, buttons, default_button, parent):
+        offered.append((buttons, default_button))
+        callback(index)
+    monkeypatch.setattr(compat, 'ask_user', ask_user)
+    monkeypatch.setattr(compat, 'full_sync', lambda mw, col, auth, upload, usn: replaced.append(upload))
+    monkeypatch.setattr(compat, 'reopen_after_full_sync', lambda mw: notifications.append('reopened'))
+    session = owner.runtime.current_session()
+    pending = owner.runtime.gui.collection_sync(includeMedia=False)
+    drain()
+    buttons = {'FULL_SYNC': ['Upload', 'Download'], 'FULL_DOWNLOAD': ['Download'], 'FULL_UPLOAD': ['Upload']}[required]
+    assert offered == [(buttons + ['Cancel'], len(buttons))]
+    assert pending.done and not owner.runtime.lifecycle_active
+    if expected is None:
+        assert pending.error.kind == 'cancelled' and replaced == []
+        assert 'reopened' not in notifications and owner.runtime.current_session() == session
+    else:
+        assert pending.error is None and replaced == [expected]
+        assert pending.value == {'collectionComplete': True, 'mediaComplete': False}
+        assert notifications[-3:] == ['reopened', 'reset', 'refreshed']
+        assert owner.runtime.current_session() != session
+
+
+@pytest.mark.parametrize('failure', ['raises', 'staysOnOldProfile', None])
+def test_profile_switch_releases_lifecycle_when_loading_fails(admitted, failure):
+    """Controlled profiles.switch lifecycle; native profile loading is replaced."""
+    import aqt
+    owner, service, drain, work, notifications = admitted
+    mw = aqt.mw
+    def load(name):
+        if failure == 'raises':
+            raise RuntimeError('profile is corrupt')
+        if failure is None:
+            mw.pm.name = name
+    mw.pm.profiles = lambda: ['test', 'Other']
+    mw.pm.load = load
+    mw.unloadProfile = lambda callback: callback()
+    mw.loadProfile = lambda onsuccess: onsuccess()
+    with pytest.raises(ApiError) as caught:
+        owner.runtime.gui.profiles_switch('Missing')
+    assert caught.value.kind == 'notFound'
+    session = owner.runtime.current_session()
+    pending = owner.runtime.gui.profiles_switch('Other')
+    assert pending.done and not owner.runtime.lifecycle_active
+    assert owner.runtime.current_session() != session
+    if failure == 'raises':
+        assert str(pending.error) == 'profile is corrupt'
+    elif failure:
+        assert pending.error.kind == 'ioError' and mw.pm.name == 'test'
+    else:
+        assert pending.error is None and mw.pm.name == 'Other'
 
 
 @pytest.mark.parametrize('failure', [None, 'network down'])
@@ -329,6 +412,40 @@ def test_legacy_gui_media_preparation_and_cleanup_are_queued(admitted, monkeypat
     assert not list((directory.parent / '.anki-connect-media-journal').iterdir())
 
 
+@pytest.mark.parametrize('append', [False, True])
+@pytest.mark.parametrize('fields', [{'Front': 'question'}, None])
+def test_legacy_gui_set_data_media_appends_to_fields_outside_patch(admitted, monkeypatch, fields, append):
+    owner, service, drain, work, notifications = admitted
+    dialog = SimpleNamespace(editor=SimpleNamespace())
+    monkeypatch.setattr(owner.runtime.gui, 'add_dialog', lambda: dialog)
+    patches = []
+    def execute(method, params, operation_id=None):
+        patches.append((params['patch'], params['mode']))
+        return {'id': 'editor', 'kind': 'add', 'variant': 'legacy', 'noteId': None,
+                'noteType': service.summary(service.resolve({'name': 'Basic'}, 'noteType')),
+                'deck': {'id': '1', 'name': 'Default'}, 'fields': {'Front': '', 'Back': ''}, 'tags': [], 'dirty': True,
+                'session': service.session}
+    monkeypatch.setattr(owner.runtime.gui, 'execute', execute)
+    note = {'modelName': 'Basic', 'audio': [
+        {'filename': 'gui.mp3', 'data': base64.b64encode(b'gui').decode(), 'fields': ['Back', 'Front']},
+        {'filename': 'skipped.mp3', 'data': base64.b64encode(b'skip').decode(), 'fields': ['back'],
+         'skipHash': hashlib.md5(b'skip').hexdigest()}]}
+    if fields is not None:
+        note['fields'] = fields
+    pending = owner.handler_async({'action': 'guiAddNoteSetData', 'version': 6,
+                                   'params': {'note': note, 'append': append}}, barrier=True)
+    drain()
+    assert pending.value == {'result': True, 'error': None}
+    assert (Path(service.col.media.dir()) / 'gui.mp3').read_bytes() == b'gui'
+    mode = 'append' if append else 'replace'
+    if fields is None:
+        assert patches == [({'noteType': {'name': 'Basic'}}, mode),
+                           ({'fields': {'Back': '[sound:gui.mp3]', 'Front': '[sound:gui.mp3]'}}, 'append')]
+    else:
+        assert patches == [({'fields': {'Front': 'question[sound:gui.mp3]'}, 'noteType': {'name': 'Basic'}}, mode),
+                           ({'fields': {'Back': '[sound:gui.mp3]'}}, 'append')]
+
+
 def test_native_package_io_failures_are_reported_without_closing_collection(native, tmp_path):
     owner, service = native
     broken = tmp_path / 'broken.apkg'
@@ -395,9 +512,12 @@ def test_http_body_limits_stream_large_legacy_media_and_reply_with_cors(monkeypa
     assert len(body) == size
     incoming = bytearray(b'POST ' + path + b' HTTP/1.1\r\nOrigin: chrome-extension://asbplayer\r\n'
                          b'Content-Length: ' + str(size).encode() + b'\r\n\r\n' + body)
+    replied = []
     def recv(limit):
         # Every byte is already available, as with a fast local client.
         if not incoming:
+            if replied:
+                return b''
             raise BlockingIOError
         chunk = bytes(incoming[:limit])
         del incoming[:limit]
@@ -407,7 +527,10 @@ def test_http_body_limits_stream_large_legacy_media_and_reply_with_cors(monkeypa
     # EOF keeps select readable while recv supplies the in-memory request.
     # An unread marker byte makes Windows reset the connection on close.
     peer.shutdown(socket.SHUT_WR)
-    transport = SimpleNamespace(fileno=server_socket.fileno, recv=recv,
+    def shutdown(how):
+        replied.append(how)
+        server_socket.shutdown(how)
+    transport = SimpleNamespace(fileno=server_socket.fileno, recv=recv, shutdown=shutdown,
                                 send=server_socket.send, close=server_socket.close)
     client = web.WebClient(transport, server.handle_request)
     total = len(incoming)
@@ -424,7 +547,8 @@ def test_http_body_limits_stream_large_legacy_media_and_reply_with_cors(monkeypa
         if status == b'200 OK':
             assert len(received) == 1 and received[0]['params']['data'] == body[len(envelope):-3].decode()
         else:
-            assert not received
+            # The unread body is drained after the reply so closing cannot reset it.
+            assert not received and replied == [socket.SHUT_WR] and not incoming
             if path == b'/':
                 assert json.loads(reply.split(b'\r\n\r\n', 1)[1]) == {
                     'result': None, 'error': 'request body exceeds 134217728 bytes'}

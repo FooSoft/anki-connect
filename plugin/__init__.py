@@ -35,6 +35,7 @@ required_anki_version += (0,) * (len(anki_version) - len(required_anki_version))
 if anki_version < required_anki_version:
     raise Exception(f"Minimum Anki version supported: {required_anki_version[0]}.{required_anki_version[1]}.{required_anki_version[2]}")
 
+import hmac
 import inspect
 import json
 import time
@@ -70,6 +71,17 @@ LEGACY_FIELD_EDITS = frozenset(('modelFieldAdd', 'modelFieldRemove', 'modelField
 LEGACY_LIFECYCLE = ('sync', 'loadProfile')
 # Actions that run on Qt's main thread instead of as background collection work.
 LEGACY_DIRECT = LEGACY_LIFECYCLE_EXEMPT + LEGACY_LIFECYCLE + ('reloadCollection',)
+
+
+def redact_request(request):
+    """Hide API keys, including those of nested multi actions, from the request log."""
+    if not isinstance(request, dict):
+        return request
+    request = {**request, **({'key': '***'} if 'key' in request else {})}
+    params = request.get('params')
+    if isinstance(params, dict) and isinstance(params.get('actions'), list):
+        request['params'] = {**params, 'actions': [redact_request(item) for item in params['actions']]}
+    return request
 
 
 class AnkiConnect:
@@ -255,7 +267,7 @@ class AnkiConnect:
 
     def handler_async(self, request, barrier=False, depth=0):
         if self.log:
-            self.log_event('request', {**request, 'key': '***'} if isinstance(request, dict) and 'key' in request else request)
+            self.log_event('request', redact_request(request))
         reply = self.dispatch_legacy(request, barrier, depth)
         if self.log:
             reply.then(lambda source: self.log_event('reply', source.value))
@@ -269,7 +281,9 @@ class AnkiConnect:
             if depth > 16:
                 raise Exception('multi nesting limit exceeded')
             name = request.get('action', '')
-            if name != 'requestPermission' and util.setting('apiKey') and request.get('key') != util.setting('apiKey'):
+            key, supplied = util.setting('apiKey'), request.get('key')
+            if name != 'requestPermission' and key and not (
+                    isinstance(supplied, str) and hmac.compare_digest(supplied.encode('utf-8'), key.encode('utf-8'))):
                 raise Exception('valid api key must be provided')
             name, params = self.resolve_action(name, request.get('params', {}))
             if not waited and self.legacy_busy(name):

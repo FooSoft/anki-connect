@@ -138,7 +138,8 @@ def review_total(counts):
 
 def scheduler_day(cutoff):
     """The date of the scheduler day that ends at cutoff."""
-    return datetime.fromtimestamp(cutoff - 86400).date()
+    # Calendar arithmetic; a fixed 86400 seconds misses across 23-hour DST days.
+    return datetime.fromtimestamp(cutoff).date() - timedelta(days=1)
 
 
 def template_fields(text, names):
@@ -825,9 +826,19 @@ class Services:
         if not node:
             raise ApiError('notFound', 'Deck counts unavailable.')
         counts = [node.new_count, node.learn_count, node.review_count]
-        if not includeChildren:
-            for child in node.children:
-                counts = [max(0, a - b) for a, b in zip(counts, [child.new_count, child.learn_count, child.review_count])]
+        if not includeChildren and node.children:
+            # The node's counts are limited across its subtree, so subtracting
+            # children undercounts; cap the deck's own due cards by them instead.
+            # Learning follows Anki's due counts: v1 counts intraday learning steps,
+            # later schedulers count cards, including preview repeats.
+            today = self.col.sched.today
+            ahead = int(time.time()) + int(self.col.get_config('collapseTime', 1200))
+            intraday = 'left / 1000' if getattr(self.col.sched, 'name', None) == 'std' else '1'
+            own = self.col.db.first(
+                'select sum(queue = 0), sum(case when queue = 1 and due < ? then ' + intraday + ' '
+                'when queue = 4 and due <= ? then 1 when queue = 3 and due <= ? then 1 else 0 end), '
+                'sum(queue = 2 and due <= ?) from cards where did = ?', ahead, ahead, today, today, value['id'])
+            counts = [min(count, mine or 0) for count, mine in zip(counts, own)]
         dids = [value['id']] + ([id for _, id in self.col.decks.children(value['id'])] if includeChildren else [])
         total = sum(self.col.db.scalar('select count(*) from cards where did=?', id) for id in dids)
         return {'deckId': str(value['id']), **dict(zip(['new', 'learning', 'review'], counts)), 'total': total}
@@ -883,6 +894,8 @@ class Services:
         require_unique_names(model['flds'], True)
         require_unique_names(model['tmpls'], False)
         names = [field['name'] for field in model['flds']]
+        if sortField and sortField not in names:
+            raise ApiError('validationFailed', 'Unknown sort field.')
         model['sortf'] = names.index(sortField) if sortField else 0
         out = self.change(self.col.models.add_dict(model))
         return self.noteTypes_get({'id': str(out.id)})
@@ -953,9 +966,13 @@ class Services:
 
     def noteTypes_replaceText(self, find, replace, noteTypes=None, allNoteTypes=False, targets=('question', 'answer', 'css')):
         references = noteTypes if noteTypes is not None else self.noteTypes_list()
-        changed = 0
+        changed, seen = 0, set()
         for reference in references:
             model = self.resolve(reference, 'noteType')
+            # A repeated reference must not apply the replacement twice.
+            if model['id'] in seen:
+                continue
+            seen.add(model['id'])
             before = copy.deepcopy(model)
             if 'css' in targets:
                 model['css'] = model['css'].replace(find, replace)
@@ -1087,6 +1104,9 @@ class Services:
             raise ApiError('invalidParams', 'Expected a media basename.')
         return MEDIA_ILLEGAL_CHARACTERS.sub('', unicodedata.normalize('NFC', filename))
 
+    def stored_media_filename(self, filename):
+        return compat.media_stored_name(self.media_filename(filename))
+
     def media_list(self, pattern='*'):
         self.media_filename(pattern)
         return sorted(name for name in os.listdir(self.col.media.dir()) if fnmatch.fnmatchcase(name, pattern))
@@ -1128,7 +1148,7 @@ class Services:
             raise ApiError('ioError', 'Media replacement failed.', {'rollbackFailures': failures}) from error
 
     def _store_bytes(self, filename, data, collision='rename', skipIfHash=None):
-        filename = self.media_filename(filename)
+        filename = self.stored_media_filename(filename)
         sha = hashlib.sha256(data).hexdigest()
         if skipIfHash and hashlib.new(skipIfHash['algorithm'], data).hexdigest() == skipIfHash['digest']:
             return {'filename': None, 'status': 'skipped', 'sha256': sha}
@@ -1204,7 +1224,7 @@ class Services:
         review_count = sum(review_total(value) for value in graphs.reviews.count.values())
         times = sum(review_total(value) for value in graphs.reviews.time.values())
         return {'cardCount': len(card_ids), 'noteCount': len(note_ids), 'reviewCount': review_count,
-                'reviewTimeMs': times * 1000, 'newCount': counts.newCards, 'learningCount': counts.learn + counts.relearn,
+                'reviewTimeMs': times, 'newCount': counts.newCards, 'learningCount': counts.learn + counts.relearn,
                 'reviewCardCount': counts.young + counts.mature, 'suspendedCount': counts.suspended}
 
     def statistics_getHtml(self, deck=None):
@@ -1241,8 +1261,16 @@ class Services:
                     raise ApiError('validationFailed', 'Custom data must encode a JSON object.') from error
             if key == 'sm2EasePermille' and not 1300 <= value <= 65535:
                 raise ApiError('validationFailed', 'SM-2 ease must be between 1300 and 65535 permille.')
+            if key in ('intervalDays', 'repetitions', 'lapses') and value > 2147483647:
+                raise ApiError('validationFailed', key + ' exceeds native limits.')
             setattr(card, mapping[key], value)
-        self.change(compat.update_card(self.col, card))
+        import anki.errors
+        try:
+            changes = compat.update_card(self.col, card)
+        except getattr(anki.errors, 'InvalidInput', ()) as error:
+            # Anki validates custom data sizes when saving.
+            raise ApiError('validationFailed', str(error)) from error
+        self.change(changes)
         return self.card_record(self.card(cardId))
 
     def advanced_reviews_import(self, reviews):

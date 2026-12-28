@@ -980,6 +980,11 @@ def test_legacy_note_type_structure_and_conversion(native):
     assert old(native, 'modelFieldsOnTemplates', modelName='Legacy Type') == {'One': [['Front'], ['Back']]}
     assert old(native, 'findAndReplaceInModels', modelName='Legacy Type', findText='changed', replaceText='replaced') == 1
     assert 'replaced' in old(native, 'modelTemplates', modelName='Legacy Type')['One']['Front']
+    assert old(native, 'findAndReplaceInModels', modelName='Legacy Type', findText='replaced', replaceText='x',
+               front=False, back=False, css=False) == 0
+    # Adding a template under an existing name replaces that template's sides.
+    old(native, 'modelTemplateAdd', modelName='Legacy Type', template={'Name': 'One', 'Front': '{{Back}} again', 'Back': '{{Front}}'})
+    assert old(native, 'modelTemplates', modelName='Legacy Type') == {'One': {'Front': '{{Back}} again', 'Back': '{{Front}}'}}
     id = old(native, 'addNote', note={**legacy_note('conversion'), 'tags': ['old']})
     old(native, 'updateNoteModel', note={'id': id, 'modelName': 'Legacy Type', 'fields': {'Front': 'converted', 'Back': 'answer'}})
     converted = service.col.get_note(id)
@@ -1323,3 +1328,162 @@ def test_legacy_review_history_does_not_depend_on_page_cursors(native, monkeypat
     assert grouped[str(cards[0])][0] == {'id': rows[0][0], 'usn': -1, 'ease': 3, 'ivl': 4, 'lastIvl': -60,
                                          'factor': 2500, 'time': 500, 'type': 1}
     assert grouped[str(cards[2])] == grouped['999'] == []
+
+
+@pytest.mark.parametrize('name', ['con.txt', 'Mixed Case.TXT', 'trailing dot.', 'a' * 125 + '.txt'])
+def test_media_collisions_use_the_name_anki_stores(admitted, name):
+    from tests_api.helpers import native_media_name
+    owner, service, drain, work, notifications = admitted
+    expected = native_media_name(service.media_filename(name))
+    path = Path(service.col.media.dir()) / expected
+    def store(data, collision):
+        response = owner.runtime.dispatcher.request({'jsonrpc': '2.0', 'id': 1, 'method': 'media.store', 'params': {
+            'filename': name, 'collision': collision, 'source': {'data': base64.b64encode(data).decode()}}})
+        drain()
+        return owner.runtime.operations.get(response.value['result']['operationId'])
+    assert store(b'one', 'error')['result']['filename'] == expected
+    conflict = store(b'two', 'error')
+    assert conflict['state'] == 'failed' and conflict['error']['data']['type'] == 'conflict'
+    assert store(b'two', 'replace')['result']['filename'] == expected and path.read_bytes() == b'two'
+    assert store(b'three', 'rename')['result']['filename'] != expected
+    # Legacy storeMediaFile replaces existing files by default.
+    data = base64.b64encode(b'four').decode()
+    assert old((owner, service), 'storeMediaFile', filename=name, data=data) == expected
+    assert path.read_bytes() == b'four'
+
+
+def test_statistics_summary_review_time_is_milliseconds(native):
+    owner, service = native
+    card = call(service, 'notes.create', **note_input('timed'))['cardIds'][0]
+    prediction = call(service, 'scheduling.predict', cardId=card)
+    call(service, 'scheduling.answer', cardId=card, rating='good', stateToken=prediction['stateToken'], elapsedMs=5000)
+    assert service.col.db.scalar('select sum(time) from revlog') == 5000
+    assert call(service, 'statistics.getSummary')['reviewTimeMs'] == 5000
+
+
+def test_deck_counts_without_children_report_own_cards(native):
+    owner, service = native
+    parent, child = (call(service, 'decks.create', name=name) for name in ('Parent', 'Parent::Child'))
+    for index in range(3):
+        for deck in ('Parent', 'Parent::Child'):
+            call(service, 'notes.create', **{**note_input(deck + str(index)), 'deck': {'name': deck}})
+    call(service, 'deckPresets.update', preset={'id': '1'}, settings={'newPerDay': 3})
+    combined = call(service, 'decks.getCounts', deck={'name': 'Parent'})
+    own = call(service, 'decks.getCounts', deck={'name': 'Parent'}, includeChildren=False)
+    # Child cards share the parent's limit, but the parent's own cards still fit it.
+    assert (combined['new'], combined['total']) == (3, 6)
+    assert (own['new'], own['learning'], own['review'], own['total']) == (3, 0, 0, 3)
+
+
+@pytest.mark.parametrize('with_child', [False, True])
+def test_deck_counts_without_children_count_learning_like_anki(native, with_child):
+    owner, service = native
+    parent = call(service, 'decks.create', name='Parent')
+    if with_child:
+        call(service, 'decks.create', name='Parent::Child')
+        call(service, 'notes.create', **{**note_input('child'), 'deck': {'name': 'Parent::Child'}})
+    stepping, preview = (int(call(service, 'notes.create', **{**note_input(front), 'deck': {'id': parent['id']}})['cardIds'][0])
+                         for front in ('stepping', 'preview'))
+    due = int(time.time()) - 60
+    # v1 counts the two remaining steps; later schedulers count each card, including preview repeats.
+    service.col.db.execute('update cards set type=1, queue=1, due=?, left=2002 where id=?', due, stepping)
+    service.col.db.execute('update cards set type=1, queue=4, due=? where id=?', due, preview)
+    combined = call(service, 'decks.getCounts', deck={'id': parent['id']})
+    own = call(service, 'decks.getCounts', deck={'id': parent['id']}, includeChildren=False)
+    assert combined['learning'] >= 2
+    assert own['learning'] == combined['learning']
+
+
+def test_note_type_edits_dedupe_references_and_validate_sort_field(native):
+    owner, service = native
+    model = service.col.models.by_name('Basic')
+    before = model['css']
+    result = call(service, 'noteTypes.replaceText', find='a', replace='aa', targets=['css'],
+                  noteTypes=[{'name': 'Basic'}, {'id': str(model['id'])}])
+    assert service.col.models.by_name('Basic')['css'] == before.replace('a', 'aa')
+    assert result['changedCount'] == 1
+    with pytest.raises(ApiError) as caught:
+        call(service, 'noteTypes.create', name='Sorted', fields=[{'name': 'A'}], sortField='Missing',
+             templates=[{'name': 'Card', 'questionHtml': '{{A}}', 'answerHtml': '{{A}}'}])
+    assert caught.value.kind == 'validationFailed'
+    assert service.col.models.by_name('Sorted') is None
+
+
+def test_advanced_card_updates_reject_values_anki_cannot_store(native):
+    owner, service = native
+    card = call(service, 'notes.create', **note_input('limits'))['cardIds'][0]
+    patches = [{'repetitions': 2 ** 33}, {'lapses': 2 ** 31}, {'intervalDays': 2 ** 31}]
+    if hasattr(service.col.get_card(int(card)), 'custom_data'):
+        # Anki limits custom data keys to eight bytes.
+        patches.append({'customData': '{"averylongkey": 1}'})
+    for patch in patches:
+        with pytest.raises(ApiError) as caught:
+            call(service, 'advanced.cards.update', cardId=card, patch=patch)
+        assert caught.value.kind == 'validationFailed', patch
+    stored = service.col.get_card(int(card))
+    assert (stored.reps, stored.lapses, stored.ivl) == (0, 0, 0)
+
+
+@pytest.mark.skipif(not hasattr(time, 'tzset'), reason='time.tzset is unavailable')
+def test_scheduler_day_after_a_23_hour_dst_day(monkeypatch):
+    from plugin.services import scheduler_day
+    monkeypatch.setenv('TZ', 'America/New_York')
+    time.tzset()
+    try:
+        # With rollover at midnight, the 23-hour day of 2026-03-08 ends at local midnight.
+        cutoff = int(datetime.datetime(2026, 3, 9).timestamp())
+        assert scheduler_day(cutoff) == datetime.date(2026, 3, 8)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_review_filters_select_kind_deck_tree_and_home_membership(native):
+    owner, service = native
+    col = service.col
+    parent = call(service, 'decks.create', name='Parent')
+    child = call(service, 'decks.create', name='Parent::Child')
+    home, nested, moved = (int(call(service, 'notes.create', **note_input(front, deck={'id': deck['id']}))['cardIds'][0])
+                           for front, deck in (('home', parent), ('nested', child), ('moved', parent)))
+    did = col.decks.new_filtered('Filtered')
+    deck = col.decks.get(did)
+    deck['terms'] = [['cid:{}'.format(moved), 100, 0]]
+    col.decks.save(deck)
+    col.sched.rebuild_filtered_deck(did)
+    base = 1700000000000
+    # Two answers, a filtered-deck answer, then manual (4) and rescheduled (5) entries.
+    kinds = [(home, 1), (nested, 1), (moved, 1), (home, 4), (nested, 5)]
+    col.db.executemany('insert into revlog values (?,?,-1,3,1,0,2500,100,?)',
+                       [(base + index, card, kind) for index, (card, kind) in enumerate(kinds)])
+    def ids(**params):
+        return [int(item['id']) - base for item in call(service, 'reviews.list', **params)['items']]
+    assert ids(deck={'id': parent['id']}) == [0, 3]
+    assert ids(deck={'id': parent['id']}, membership='home') == [0, 2, 3]
+    assert ids(deck={'id': str(did)}) == [2]
+    assert ids(deck={'id': parent['id']}, includeChildren=True) == [0, 1, 3, 4]
+    assert ids(deck={'id': parent['id']}, includeChildren=True, includeManual=False) == [0, 1]
+    assert ids(afterId=str(base + 1)) == [2, 3, 4]
+    assert [item['kind'] for item in call(service, 'reviews.list', cardIds=[str(nested)])['items']] == ['review', 'rescheduled']
+    assert call(service, 'reviews.getLatestId', deck={'id': parent['id']}) == {'id': str(base + 3)}
+    assert call(service, 'reviews.getLatestId', deck={'id': parent['id']}, membership='home') == {'id': str(base + 3)}
+    assert call(service, 'reviews.getLatestId', deck={'id': str(did)}) == {'id': str(base + 2)}
+
+
+def test_preset_delete_requires_a_distinct_replacement_while_in_use(native):
+    owner, service = native
+    preset = call(service, 'deckPresets.create', name='Doomed')
+    other = call(service, 'deckPresets.create', name='Other')
+    deck = call(service, 'decks.create', name='Uses')
+    call(service, 'deckPresets.assign', decks=[{'id': deck['id']}], preset={'id': preset['id']})
+    for params in ({'preset': {'id': '1'}}, {'preset': {'id': preset['id']}},
+                   {'preset': {'id': preset['id']}, 'replacement': {'id': preset['id']}}):
+        with pytest.raises(ApiError) as caught:
+            call(service, 'deckPresets.delete', **params)
+        assert caught.value.kind == 'conflict'
+    assert call(service, 'decks.get', deck={'id': deck['id']})['presetId'] == preset['id']
+    assert call(service, 'deckPresets.delete', preset={'id': preset['id']}, replacement={'id': other['id']}) == {'changed': True}
+    assert call(service, 'decks.get', deck={'id': deck['id']})['presetId'] == other['id']
+    call(service, 'deckPresets.assign', decks=[{'id': deck['id']}], preset={'id': '1'})
+    # An unused preset needs no replacement.
+    call(service, 'deckPresets.delete', preset={'id': other['id']})
+    assert {item['id'] for item in call(service, 'deckPresets.list')} == {'1'}

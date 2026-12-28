@@ -140,7 +140,7 @@ app = aqt._run(['anki', '-b', str(base), '-p', 'User 1', '-l', 'en'], exec=False
 
 
 from plugin import AnkiConnect, Edit
-from plugin.protocol import Deferred
+from plugin.protocol import ApiError, Deferred
 owner = AnkiConnect()
 if Edit is not None:
     Edit.register_with_anki()
@@ -761,6 +761,28 @@ try:
         wait_until(lambda: dialog.editor.note is not None and dialog.editor.note.id == int(note['noteId']),
                    description='custom editor returns to the previous note')
         print('PASS deleting the shown note closes the custom preview', flush=True)
+        # A script still pending when its editor closes fails instead of waiting forever.
+        hanging = owner.runtime.gui.javascript(dialog.editor, 'window.hangingScript = true; await new Promise(() => {});',
+                                               ready=SAVE_READY)
+        started = time.monotonic()
+        wait_until(lambda: hanging.done or result(owner.runtime.gui.javascript(dialog.editor, 'return !!window.hangingScript;')),
+                   description='pending editor script starts')
+        dialog.close()
+        wait_until(lambda: aqt.dialogs._dialogs[Edit.dialog_registry_tag][1] is None, description='custom editor closes')
+        wait_until(lambda: hanging.done, description='pending editor script fails after close')
+        assert isinstance(hanging.error, ApiError) and hanging.error.kind == 'notFound', hanging.error
+        assert time.monotonic() - started < 15
+        print('PASS closing the custom editor fails its pending script', flush=True)
+        # Deleting every note of the history elsewhere closes the dialog rather
+        # than leaving a window whose editor was cleaned up.
+        from plugin.edit import history
+        assert old('guiEditNote', note=int(note['noteId'])) is None
+        dialog = aqt.dialogs._dialogs[Edit.dialog_registry_tag][1]
+        wait_until(page_ready(dialog.editor.web, SAVE_READY))
+        assert old('deleteNotes', notes=list(history.note_ids)) is None
+        wait_until(lambda: aqt.dialogs._dialogs[Edit.dialog_registry_tag][1] is None and not dialog.isVisible(),
+                   description='custom editor closes after its last note is deleted')
+        print('PASS deleting the last history note closes the custom editor', flush=True)
         aqt.dialogs.closeAll(onsuccess=lambda: None)
         wait_until(aqt.dialogs.allClosed)
     if scenario == 'reviewer':

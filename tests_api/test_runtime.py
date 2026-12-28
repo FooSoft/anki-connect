@@ -269,6 +269,12 @@ def test_http_request_parsing_and_deprecated_cors_setting(monkeypatch):
     for header in (b'Content-Length: 2', b'Origin: https://unknown.example'):
         with pytest.raises(ValueError):
             client.parse_request(b'POST / HTTP/1.1\r\n' + header + b'\r\n' + header + b'\r\n\r\n{}')
+    # Framing the server cannot honor fails instead of being guessed.
+    for head in (b'POST / HTTP/2.0', b'POST / HTTP/1.1\r\nTransfer-Encoding: chunked', b'POST / HTTP/1.1\r\nContent-Length: -1',
+                 b'POST /api/v1', b'POST / HTTP/1.1\r\nX-Big: ' + b'a' * 65536):
+        with pytest.raises(ValueError):
+            client.parse_request(head + b'\r\n\r\n{}')
+    assert client.parse_request(b'post / HTTP/1.0\r\n\r\n')[0].method == b'POST'
 
 
 def test_conversion_preserves_cards_and_native_undo(native):
@@ -324,6 +330,18 @@ def test_reset_applies_native_options(native):
 def test_legacy_preset_changes_use_native_updates(native):
     owner, service = native
     legacy = Legacy(owner, service)
+    config = legacy.call('getDeckConfig', {'deck': 'Default'})
+    # Unchanged round trips, renames, and the documented partial config all succeed.
+    assert legacy.call('saveDeckConfig', {'config': config})
+    assert legacy.call('saveDeckConfig', {'config': {**config, 'name': 'Renamed'}})
+    assert service.col.decks.get_config(1)['name'] == 'Renamed'
+    assert legacy.call('saveDeckConfig', {'config': {'id': 1, 'new': {'perDay': 25}}})
+    assert service.col.decks.get_config(1)['new']['perDay'] == 25
+    assert service.col.decks.get_config(1)['rev']['perDay'] == config['rev']['perDay']
+    # Filtered decks have no preset; the historical lookup returned the deck itself.
+    did = service.col.decks.new_filtered('Filtered')
+    filtered = legacy.call('getDeckConfig', {'deck': 'Filtered'})
+    assert filtered['id'] == did and filtered['dyn']
     config = legacy.call('getDeckConfig', {'deck': 'Default'})
     config['new']['bury'] = True
     config['new']['order'] = 0
@@ -394,6 +412,17 @@ def test_execute_operation_waits_and_continues_after_errors(admitted):
     assert notifications
 
 
+def test_execute_without_collection_reports_it_unavailable(admitted, monkeypatch):
+    import aqt
+    owner, service, drain, work, notifications = admitted
+    monkeypatch.setattr(aqt.mw, 'col', None)
+    response = owner.runtime.dispatcher.request({'jsonrpc': '2.0', 'id': 1, 'method': 'api.execute',
+                                                 'params': {'commands': [{'method': 'decks.list'}]}})
+    drain()
+    operation = owner.runtime.operations.get(response.value['result']['operationId'])
+    assert operation['result']['items'][0]['error']['data']['type'] == 'collectionUnavailable'
+
+
 def test_media_rollback_removes_repeated_renamed_installs(native):
     from plugin.media import MediaTransaction
     _, service = native
@@ -435,6 +464,27 @@ def test_recoverable_media_journal_and_owned_rollback(native):
     assert MediaTransaction.recover(service) == []
     assert service.store_bytes('owned.txt', b'later', collision='replace')['filename'] == 'owned.txt'
     assert (directory / 'owned.txt').read_bytes() == b'later'
+    # A note may reference an install whose journal never recorded the commit; keep that file.
+    interrupted = MediaTransaction(service)
+    interrupted.install('referenced.txt', b'used')
+    call(service, 'notes.create', noteType={'name': 'Basic'}, deck={'name': 'Default'},
+         fields={'Front': '<img src="referenced.txt">', 'Back': ''})
+    interrupted.release()
+    # Committed and acquisition-only journals need no restore; corrupt ones are quarantined.
+    committed = MediaTransaction(service)
+    committed.install('committed.txt', b'kept')
+    committed.committed = True
+    committed.persist()
+    committed.release()
+    journals = conflicted.path.parent
+    (journals / 'acquiring').mkdir()
+    (journals / 'corrupt').mkdir()
+    (journals / 'corrupt' / 'manifest.json').write_text('{not json')
+    failures = MediaTransaction.recover(service)
+    assert [failure['journal'] for failure in failures] == ['corrupt']
+    assert (directory / 'referenced.txt').read_bytes() == b'used'
+    assert (directory / 'committed.txt').read_bytes() == b'kept'
+    assert sorted(path.name for path in journals.iterdir()) == sorted([conflicted.path.name + '.unresolved', 'corrupt.unresolved'])
 
 
 def test_media_recovery_runs_once_per_session(admitted, monkeypatch):
@@ -550,6 +600,20 @@ def test_discovery_and_dispatch_agree_on_missing_native_capability(admitted, mon
     assert not work
 
 
+@pytest.mark.skipif(not compat.editor_dialog_available(), reason='The custom editor needs Anki 2.1.50.')
+def test_custom_editor_history_keeps_view_order_when_pruned(admitted):
+    from plugin.edit import History
+    owner, service, drain, work, notifications = admitted
+    ids = [call(service, 'notes.create', noteType={'name': 'Basic'}, deck={'name': 'Default'},
+                fields={'Front': front})['noteId'] for front in ('older', 'deleted', 'newer')]
+    history = History()
+    for id in reversed(ids):
+        history.append(service.col.get_note(int(id)))
+    service.col.remove_notes([int(ids[1])])
+    history.remove_invalid_notes()
+    assert history.note_ids == [int(ids[2]), int(ids[0])]
+
+
 def test_unload_hook_invalidates_same_collection_identity(admitted):
     # Before 2.1.20 the profile hook ran by name as unloadProfile.
     profile_will_close = compat.gui_hook('profile_will_close')
@@ -649,6 +713,39 @@ def test_operation_rejects_invalid_terminal_result():
     assert record['state'] == 'failed'
     assert record['error']['data']['type'] == 'internalError'
     assert 'result' not in record
+
+def test_operations_limit_active_work_cancel_by_state_and_prune_results(monkeypatch):
+    tasks, now = [], [1000.0]
+    monkeypatch.setitem(SCHEMA['x-limits'], 'maxActiveOperations', 2)
+    monkeypatch.setitem(SCHEMA['x-limits'], 'maxRetainedOperations', 1)
+    operations = Operations(tasks.append, now=lambda: now[0])
+    hanging, started = Deferred(), []
+    queued = operations.submit('test', None, lambda key: started.append('queued'))['operationId']
+    running = operations.submit('test', None, lambda key: started.append('running') or hanging)['operationId']
+    with pytest.raises(ApiError) as caught:
+        operations.submit('test', None, lambda key: None)
+    assert caught.value.kind == 'busy'
+    assert operations.cancel(queued) == {'requested': True}
+    while tasks:
+        tasks.pop(0)()
+    # A queued cancellation never starts; a running one needs a cancellation hook.
+    assert started == ['running']
+    assert operations.get(queued)['state'] == 'cancelled' and operations.completions[queued].error.kind == 'cancelled'
+    with pytest.raises(ApiError) as caught:
+        operations.cancel(running)
+    assert caught.value.kind == 'unsupportedCapability'
+    now[0] += 1
+    hanging.resolve({'done': True})
+    assert operations.cancel(running) == {'requested': False}
+    # Only the newest terminal record is kept once the retained limit is exceeded.
+    with pytest.raises(ApiError) as caught:
+        operations.get(queued)
+    assert caught.value.kind == 'notFound'
+    assert operations.get(running)['result'] == {'done': True}
+    now[0] += SCHEMA['x-limits']['operationRetentionSeconds'] + 1
+    with pytest.raises(ApiError):
+        operations.get(running)
+    assert not operations.completions and not operations.records
 
 
 def test_deferred_runs_every_callback_when_one_fails():

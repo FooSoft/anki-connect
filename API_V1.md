@@ -120,12 +120,14 @@ when empty. Always send an `id` for commands. Entity IDs are decimal strings;
 request IDs may be strings, integers, or null. `/api/v1` is the API version and `"2.0"`
 is the JSON-RPC protocol version.
 
-If `apiKey` is configured, include `Authorization: Bearer <key>`. Authentication
-is disabled when the key is null or empty. Origin permission is checked separately using
+If `apiKey` is configured, include `Authorization: Bearer <key>`; the scheme name is
+case-insensitive. Authentication is disabled when the key is null or empty. Origin permission is checked separately using
 `webCorsOriginList` and `ignoreOriginList`. `access.requestPermission` uses the
 actual HTTP origin, is exempt from the API key check, and never returns the key.
 
-JSON-RPC results and errors use HTTP 200, including parse errors. Transport
+JSON-RPC results and errors use HTTP 200, including parse errors. Bodies with
+`NaN`, `Infinity`, numbers that overflow to infinity, or excessive nesting are
+parse errors. Transport
 rejections have empty bodies: 401 for an invalid key, 403 for a rejected origin,
 405 for a non-POST request, and 413 for an oversized body. Rejections carry CORS
 headers so browsers can read the status. Check the HTTP status before parsing JSON. OPTIONS replies support browser preflight for JSON and
@@ -1440,7 +1442,7 @@ Additional `oneOf` constraint:
 
 [Count](#type-count).
 
-**Errors:** `collectionUnavailable`, `editorConflict`, `internalError`, `invalidParams`, `staleSession`.
+**Errors:** `collectionUnavailable`, `editorConflict`, `internalError`, `invalidParams`, `notFound`, `staleSession`.
 
 **Example request**
 
@@ -2996,7 +2998,7 @@ Acquire and store media using Anki filename normalization.
 
 **Scope:** collection. **Completion:** operation. **Undo:** `none`.
 
-Reject traversal and path separators in filename. Validate strict base64 and source types before acquisition. Skip comparison is against incoming bytes and never deletes an existing file. Replacement is explicit and not collection-undoable.
+Reject traversal and path separators in filename. Validate strict base64 and source types before acquisition. Skip comparison is against incoming bytes and never deletes an existing file. Collisions are checked against the name Anki stores, which removes control characters, suffixes Windows device names and trailing dots or spaces, truncates to 120 bytes and, from Anki 26.5, lowercases; the result reports that name. Replacement is explicit and not collection-undoable.
 
 **Parameters**
 

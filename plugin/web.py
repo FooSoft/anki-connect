@@ -1,5 +1,7 @@
 """Nonblocking HTTP transport for the legacy and JSON-RPC endpoints."""
+import hmac
 import json
+import math
 import select
 import socket
 import time
@@ -36,11 +38,15 @@ class WebClient:
         self.write_buffer = b''
         self.pending = False
         self.expected = None
+        # Replies sent before the whole request was read close gracefully: see drain().
+        self.linger = self.draining = False
         self.started = time.monotonic()
 
     def advance(self, recv_size=65536):
         if self.sock is None:
             return False
+        if self.draining:
+            return self.drain(recv_size)
         if not self.pending and time.monotonic() - self.started > IDLE_TIMEOUT_SECONDS:
             self.close()
             return False
@@ -72,6 +78,7 @@ class WebClient:
                     self.read_buffer = bytearray()
                     self.expected = None
                     self.pending = True
+                    self.linger = req.too_large
                     try:
                         reply = self.handler(req)
                     except Exception as error:
@@ -87,6 +94,7 @@ class WebClient:
                 pass
             except (ValueError, UnicodeError):
                 self.write_buffer = b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n'
+                self.linger = True
             except OSError:
                 self.close()
                 return False
@@ -97,6 +105,8 @@ class WebClient:
                     self.started = time.monotonic()
                 self.write_buffer = self.write_buffer[length:]
                 if not self.write_buffer:
+                    if self.linger:
+                        return self.begin_drain()
                     self.close()
                     return False
             except BlockingIOError:
@@ -104,6 +114,39 @@ class WebClient:
             except OSError:
                 self.close()
                 return False
+        return True
+
+    def begin_drain(self):
+        # Closing with unread input makes the kernel reset the connection, and
+        # clients still sending the body would lose the reply. Signal the end of
+        # the reply instead, then discard input until the client closes.
+        try:
+            self.sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            self.close()
+            return False
+        self.draining, self.started = True, time.monotonic()
+        return True
+
+    def drain(self, recv_size):
+        if time.monotonic() - self.started > IDLE_TIMEOUT_SECONDS:
+            self.close()
+            return False
+        if not select.select([self.sock], [], [], 0)[0]:
+            return True
+        received = 0
+        try:
+            while received < MAX_READ_PER_ADVANCE:
+                msg = self.sock.recv(recv_size)
+                if not msg:
+                    self.close()
+                    return False
+                received += len(msg)
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.close()
+            return False
         return True
 
     def close(self):
@@ -203,12 +246,18 @@ class WebServer:
         try:
             def reject_constant(value):
                 raise ValueError('Non-finite JSON number')
-            params = json.loads(req.body.decode('utf-8'), parse_constant=reject_constant)
+            def parse_float(value):
+                # Literals such as 1e400 overflow to infinity, which JSON cannot represent.
+                number = float(value)
+                if not math.isfinite(number):
+                    reject_constant(value)
+                return number
+            params = json.loads(req.body.decode('utf-8'), parse_constant=reject_constant, parse_float=parse_float)
             if not rpc:
                 from .legacy import legacy_request
                 params = legacy_request(params)
                 jsonschema.validate(params, request_schema)
-        except (ValueError, UnicodeError, jsonschema.ValidationError, ApiError) as error:
+        except (ValueError, UnicodeError, RecursionError, jsonschema.ValidationError, ApiError) as error:
             if not allowed:
                 return response(None, '403 Forbidden', empty=True)
             if rpc:
@@ -223,7 +272,9 @@ class WebServer:
             origin = req.headers.get(b'origin', b'').decode()
         if rpc:
             key = util.setting('apiKey')
-            if key and not permission and req.headers.get(b'authorization') != ('Bearer ' + key).encode():
+            scheme, _, token = req.headers.get(b'authorization', b'').partition(b' ')
+            if key and not permission and not (scheme.lower() == b'bearer' and
+                                               hmac.compare_digest(token.strip(), key.encode('utf-8'))):
                 return response(None, '401 Unauthorized', empty=True)
             if self.rpc_handler is None:
                 return response(None, '404 Not Found', empty=True)

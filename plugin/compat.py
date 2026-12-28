@@ -908,6 +908,47 @@ def field_checksum(text):
     return _utility('field_checksum', 'fieldChecksum')(text)
 
 
+_MEDIA_DEVICE_NAME = re.compile(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)', re.IGNORECASE)
+_MEDIA_CONTROL_CHARACTERS = re.compile(r'[\x00-\x1f\x7f]')
+
+
+def _media_truncated(name, limit=120):
+    if len(name.encode()) <= limit:
+        return name
+    def cut(text, size):
+        return text.encode()[:size].decode(errors='ignore')
+    stem, dot, extension = name.rpartition('.')
+    if not dot:
+        stem, extension = extension, ''
+    extension = cut(extension, 10)
+    # Room for the dot and a trailing underscore.
+    stem = cut(stem, limit - len(extension.encode()) - 2)
+    name = stem + '.' + extension if extension else stem
+    return name + '_' if name.endswith(('.', ' ')) else name
+
+
+def _media_portable(name):
+    name = _MEDIA_CONTROL_CHARACTERS.sub('', name)
+    name = _MEDIA_DEVICE_NAME.sub(r'\1_\2', name)
+    if name.endswith(('.', ' ')):
+        name += '_'
+    return _media_truncated(name)
+
+
+def media_stored_name(filename):
+    """The name Anki's media writer gives an already NFC, illegal-character-free basename.
+
+    Storing under it keeps collision checks on the file Anki will actually write.
+    From 2.1.22 the writer makes names portable; from 26.5 it also lowercases them."""
+    if not at_least(2, 1, 22):
+        return filename
+    name = _media_portable(filename)
+    if VERSION >= parse_version('26.5b1'):
+        # Lowercasing can lengthen a name, so the writer truncates again.
+        name = _media_portable(name.lower())
+    return name
+
+
 def parsed(value, cls):
     """Before 2.1.50 some backend calls returned serialized messages for the web frontend."""
     if isinstance(value, bytes):

@@ -355,6 +355,9 @@ def test_api_log_records_legacy_requests_and_replies_without_key(admitted, monke
     try:
         assert exchange(owner, drain, {'action': 'deckNames', 'version': 6, 'key': 'secret'}) == {
             'result': ['Default'], 'error': None}
+        nested = {'action': 'deckNames', 'version': 6, 'key': 'secret'}
+        assert exchange(owner, drain, {'action': 'multi', 'version': 6, 'key': 'secret', 'params': {'actions': [
+            nested, {'action': 'multi', 'params': {'actions': [nested]}}]}})['error'] is None
     finally:
         owner.log.close()
     log = (tmp_path / 'api.log').read_text()

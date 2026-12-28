@@ -1509,7 +1509,7 @@
         "guiEditNote",
         "updateModelStyling"
       ],
-      "notes": "Real Qt windows, native collection, and disposable profiles. Checks observable UI/native effects and completion. Legacy helper preserves admission replies and then awaits created operations. A legacy styling write first saves unsent custom-editor webview input, which survives the editor reload. Deleting the shown note through legacy deleteNotes closes the custom editor's card preview and returns the editor to the previous note. Silent-card audio checks call plumbing only; audible output remains deferred."
+      "notes": "Real Qt windows, native collection, and disposable profiles. Checks observable UI/native effects and completion. Legacy helper preserves admission replies and then awaits created operations. A legacy styling write first saves unsent custom-editor webview input, which survives the editor reload. Deleting the shown note through legacy deleteNotes closes the custom editor's card preview and returns the editor to the previous note. Closing the editor fails a pending editor script with notFound well before the timeout, and deleting every history note closes the editor. Silent-card audio checks call plumbing only; audible output remains deferred."
     },
     {
       "source": "tools/smoke_gui.py",
@@ -2428,6 +2428,159 @@
         "saveDeckConfig"
       ],
       "notes": "A getDeckConfig/saveDeckConfig round trip without mod and usn, as sent by emacs-anki, saves on every release; 2.1.24-2.1.44 backends otherwise reject the missing fields."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
+      "case": "test_media_collisions_use_the_name_anki_stores",
+      "layer": "controlled-admission",
+      "outcome": "success",
+      "v1": ["media.store"],
+      "legacy": ["storeMediaFile"],
+      "notes": "Collision checks use the name this release's media writer stores (device names, case, trailing dots, long names); replace and rename results are compared with native writes."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
+      "case": "test_media_collisions_use_the_name_anki_stores",
+      "layer": "controlled-admission",
+      "outcome": "failure",
+      "v1": ["media.store"],
+      "legacy": [],
+      "notes": "An error-mode collision with a name Anki normalizes reports conflict."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
+      "case": "test_statistics_summary_review_time_is_milliseconds",
+      "layer": "native-service",
+      "outcome": "success",
+      "v1": ["notes.create", "scheduling.predict", "scheduling.answer", "statistics.getSummary"],
+      "legacy": [],
+      "notes": "Review time totals match native revlog milliseconds."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
+      "case": "test_deck_counts_without_children_report_own_cards",
+      "layer": "native-service",
+      "outcome": "success",
+      "v1": ["decks.create", "notes.create", "deckPresets.update", "decks.getCounts"],
+      "legacy": [],
+      "notes": "Own-deck counts stay within the native limit instead of subtracting limit-capped child counts."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
+      "case": "test_note_type_edits_dedupe_references_and_validate_sort_field",
+      "layer": "native-service",
+      "outcome": "success",
+      "v1": ["noteTypes.replaceText"],
+      "legacy": [],
+      "notes": "A note type named twice is replaced once."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
+      "case": "test_note_type_edits_dedupe_references_and_validate_sort_field",
+      "layer": "native-service",
+      "outcome": "failure",
+      "v1": ["noteTypes.create"],
+      "legacy": [],
+      "notes": "An unknown sort field fails validation and creates nothing."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
+      "case": "test_advanced_card_updates_reject_values_anki_cannot_store",
+      "layer": "native-service",
+      "outcome": "failure",
+      "v1": ["advanced.cards.update"],
+      "legacy": [],
+      "notes": "Out-of-range counters and native custom-data rejections fail validation and leave the card unchanged."
+    },
+    {
+      "source": "tests_api/test_runtime.py",
+      "case": "test_legacy_preset_changes_use_native_updates",
+      "layer": "legacy-forwarder",
+      "outcome": "failure",
+      "v1": [],
+      "legacy": ["saveDeckConfig"],
+      "notes": "Unknown config keys are rejected with false."
+    },
+    {
+      "source": "tests_api/test_runtime.py",
+      "case": "test_execute_without_collection_reports_it_unavailable",
+      "layer": "controlled-admission",
+      "outcome": "failure",
+      "v1": ["api.execute", "decks.list"],
+      "legacy": [],
+      "notes": "Commands inside api.execute report collectionUnavailable when no collection is open."
+    },
+    {
+      "source": "tests_api/test_legacy_errors.py",
+      "case": "test_api_log_records_legacy_requests_and_replies_without_key",
+      "layer": "controlled-admission",
+      "outcome": "success",
+      "v1": [],
+      "legacy": ["multi"],
+      "notes": "Nested multi action keys are redacted from the request log; the log is checked, not each nested result."
+    },
+    {
+      "source": "tests_api/test_boundaries.py",
+      "case": "test_legacy_gui_set_data_media_appends_to_fields_outside_patch",
+      "layer": "controlled-admission",
+      "outcome": "success",
+      "v1": [],
+      "legacy": ["guiAddNoteSetData"],
+      "notes": "Real native media writes; attachment references for fields outside the text patch append to the draft in a second update. GUI objects are substituted."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
+      "case": "test_review_filters_select_kind_deck_tree_and_home_membership",
+      "layer": "native-service",
+      "outcome": "success",
+      "v1": ["decks.create", "notes.create", "reviews.list", "reviews.getLatestId"],
+      "legacy": [],
+      "notes": "Real native revlog rows; deck tree, current and home membership of a natively built filtered deck, manual-entry exclusion, and afterId select the expected history."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
+      "case": "test_preset_delete_requires_a_distinct_replacement_while_in_use",
+      "layer": "native-service",
+      "outcome": "failure",
+      "v1": ["deckPresets.delete"],
+      "legacy": [],
+      "notes": "Deleting Default, an in-use preset without a replacement, or with itself as replacement is a conflict and leaves the deck assignment unchanged."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
+      "case": "test_preset_delete_requires_a_distinct_replacement_while_in_use",
+      "layer": "native-service",
+      "outcome": "success",
+      "v1": ["deckPresets.create", "decks.create", "deckPresets.assign", "deckPresets.delete", "decks.get", "deckPresets.list"],
+      "legacy": [],
+      "notes": "Native preset updates move dependent decks to the replacement; unused presets delete without one."
+    },
+    {
+      "source": "tests_api/test_boundaries.py",
+      "case": "test_sync_full_sync_choice_replaces_the_chosen_side_or_cancels",
+      "layer": "mocked-gui",
+      "outcome": "not-executed",
+      "v1": ["collection.sync"],
+      "legacy": [],
+      "notes": "Controlled orchestration verifies the offered full-sync directions, that the chosen side is replaced before reopening and resetting, that Cancel fails as cancelled without closing the collection, and that lifecycle admission is released. Native full sync and the choice dialog are replaced."
+    },
+    {
+      "source": "tests_api/test_boundaries.py",
+      "case": "test_profile_switch_releases_lifecycle_when_loading_fails",
+      "layer": "mocked-gui",
+      "outcome": "not-executed",
+      "v1": ["profiles.switch"],
+      "legacy": [],
+      "notes": "Controlled lifecycle verifies unknown profiles fail as notFound and that a raising or ineffective profile load fails while invalidating the session and releasing lifecycle admission. Native profile loading is replaced."
+    },
+    {
+      "source": "tests_api/test_compatibility.py",
+      "case": "test_deck_counts_without_children_count_learning_like_anki",
+      "layer": "native-service",
+      "outcome": "success",
+      "v1": ["decks.create", "notes.create", "decks.getCounts"],
+      "legacy": [],
+      "notes": "Native deck tree counts with and without a child deck; own learning counts follow Anki's rules for v1 learning steps and preview repeats."
     }
   ],
   "unreferenced": {

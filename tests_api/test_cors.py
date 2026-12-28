@@ -147,3 +147,28 @@ def test_empty_api_key_disables_authentication_for_both_apis(cors_settings):
     for request in ({'action': 'version', 'version': 6}, {'action': 'version', 'version': 6, 'key': ''}):
         assert owner.handler_async(request).value == {'result': 6, 'error': None}
     assert owner.permission('', True)['requireApikey'] is False
+
+
+@pytest.mark.parametrize('authorization,status', [
+    (b'bearer secret', b'204 No Content'), (b'BEARER  secret', b'204 No Content'),
+    (b'Bearer secrets', b'401 Unauthorized'), (b'Basic secret', b'401 Unauthorized'), (b'secret', b'401 Unauthorized')])
+def test_bearer_scheme_is_case_insensitive(cors_settings, authorization, status):
+    server = WebServer(lambda request: pytest.fail('legacy handler used'), lambda request, context: completed(None))
+    response = server.handle_request(WebRequest(b'POST', {b'authorization': authorization},
+                                                b'{"jsonrpc":"2.0","method":"collection.get"}', b'/api/v1'))
+    assert response_parts(response)[0] == b'HTTP/1.1 ' + status
+
+
+@pytest.mark.parametrize('body', [b'[1e400]', b'{"value": -1E999}', b'{"value": NaN}', b'[' * 100000 + b']' * 100000])
+@pytest.mark.parametrize('path', [b'/', b'/api/v1'])
+def test_unrepresentable_json_is_a_parse_error(cors_settings, body, path):
+    server = WebServer(lambda request: pytest.fail('legacy handler used'),
+                       lambda request, context: pytest.fail('JSON-RPC handler used'))
+    status, _, reply = response_parts(server.handle_request(WebRequest(
+        b'POST', {b'authorization': b'Bearer secret'}, body, path)))
+    assert status == b'HTTP/1.1 200 OK'
+    reply = json.loads(reply)
+    if path == b'/api/v1':
+        assert reply['error']['code'] == -32700
+    else:
+        assert reply['result'] is None and reply['error']

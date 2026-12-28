@@ -299,9 +299,15 @@ class Legacy:
                 if not isinstance(config, dict) or int(config['id']) not in known:
                     return False
                 self.preset_patch(config, raw=True)
-                # Clients round-trip configs without mod/usn, which 2.1.24-2.1.44 backends require.
-                stored = known[int(config['id'])]
-                decks.updateConf({**{key: stored[key] for key in ('mod', 'usn') if key in stored}, **copy.deepcopy(config)})
+                # Merge onto the stored config: partial configs keep omitted settings, and
+                # round trips without mod/usn still satisfy 2.1.24-2.1.44 backends.
+                merged = copy.deepcopy(known[int(config['id'])])
+                for key, value in copy.deepcopy(config).items():
+                    if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                        merged[key].update(value)
+                    else:
+                        merged[key] = value
+                decks.updateConf(merged)
         except Exception:
             return False
         self.service.change(None)
@@ -759,7 +765,9 @@ class Legacy:
                     if error.kind == 'notFound':
                         raise ApiError(error.kind, '{} "{}" not found'.format(label, source[key])) from error
                     raise
-        if 'fields' in source:
+        media = any(source.get(kind) for kind in MEDIA_KINDS)
+        names = None
+        if 'fields' in source or media:
             names = draft_fields
             if names is None:
                 if 'modelName' in source or hasattr(dialog.editor, 'note'):
@@ -770,6 +778,7 @@ class Legacy:
                     # Read its draft asynchronously before matching field keys.
                     return self.runtime.gui.editor_record(dialog, 'add').map(
                         lambda record: self.gui_add_note_set_data(name, p, list(record['fields'])))
+        if 'fields' in source:
             for field in source['fields'] or {}:
                 if self.field_name(field, names) is None:
                     raise ApiError('notFound', 'Field "' + field + '" not found in current note')
@@ -780,15 +789,43 @@ class Legacy:
         for old, new in [('deckName', 'deck'), ('modelName', 'noteType')]:
             if old in source:
                 patch[new] = self.ref(source[old])
+        # As in updateNote, attachments may target fields omitted from the text
+        # patch; their references append to the draft's current contents.
+        extra = {}
+        if media:
+            supplied = patch.get('fields', {})
+            for kind in MEDIA_KINDS:
+                for entry in self.array(source.get(kind)):
+                    if entry:
+                        extra.update((field, '') for field in self.media_targets(entry, names) if field not in supplied)
         editor_id = self.runtime.gui.register(dialog, 'add')
         session = self.runtime.current_session()
         def update(_=None):
             self.runtime.capture(session)
-            return self.gui_execute('editors.updateDraft', editorId=editor_id, patch=patch,
-                                     mode='append' if p['append'] else 'replace')
-        value = (self.prepare_gui_media(patch['fields'], source).map(update)
-                 if 'fields' in patch and any(source.get(kind) for kind in MEDIA_KINDS)
-                 else update())
+            value = None
+            if patch or not extra:
+                value = self.gui_execute('editors.updateDraft', editorId=editor_id, patch=patch,
+                                         mode='append' if p['append'] else 'replace')
+            if not extra:
+                return value
+            def append(_=None):
+                self.runtime.capture(session)
+                return self.gui_execute('editors.updateDraft', editorId=editor_id, patch={'fields': extra}, mode='append')
+            return value.map(append) if isinstance(value, Deferred) else append()
+        if media:
+            targets = {**patch.get('fields', {}), **extra}
+            def split(_):
+                for field in list(extra):
+                    extra[field] = targets.pop(field)
+                    if not extra[field]:
+                        # Skipped attachments add no reference.
+                        del extra[field]
+                if 'fields' in patch:
+                    patch['fields'] = targets
+                return update()
+            value = self.prepare_gui_media(targets, source).map(split)
+        else:
+            value = update()
         if isinstance(value, Deferred):
             pending = Deferred()
             def finished(source):
@@ -987,6 +1024,9 @@ class Legacy:
     def get_deck_config(self, name, p):
         try:
             deck = self.s('decks.get', deck=self.ref(p['deck']))
+            if deck['presetId'] is None:
+                # Like confForDid, filtered decks return their own dictionary, which embeds their options.
+                return copy.deepcopy(self.service.col.decks.get(int(deck['id'])))
             return copy.deepcopy(self.service.col.decks.get_config(int(deck['presetId'])))
         except ApiError as error:
             if error.kind == 'notFound':
@@ -1009,8 +1049,15 @@ class Legacy:
             if name == 'removeDeckConfigId':
                 self.s('deckPresets.delete', preset={'id': str(p['configId'])}, replacement={'id': '1'})
                 return True
-            settings = self.preset_patch(p['config'])
-            self.s('deckPresets.update', preset={'id': str(p['config']['id'])}, name=p['config']['name'], settings=settings)
+            config = p['config']
+            settings = self.preset_patch(config)
+            # Unchanged settings and a missing name are not edits; the update rejects empty patches.
+            edits = {key: value for key, value in (('name', config.get('name')), ('settings', settings)) if value}
+            preset = {'id': str(config['id'])}
+            if edits:
+                self.s('deckPresets.update', preset=preset, **edits)
+            else:
+                self.s('deckPresets.get', preset=preset)
             return True
         except Exception:
             return False

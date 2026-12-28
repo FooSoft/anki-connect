@@ -350,7 +350,7 @@ class Runtime:
             name = command['method']
             try:
                 params = dict(command.get('params', {}))
-                if SCHEMA['x-methods'][name]['scope'] == 'collection':
+                if session is not None and SCHEMA['x-methods'][name]['scope'] == 'collection':
                     params.setdefault('session', session)
                 pending = self.await_value(self.dispatcher.invoke(name, params))
             except Exception as error:
