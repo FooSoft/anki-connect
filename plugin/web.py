@@ -256,7 +256,7 @@ class WebServer:
             if not rpc:
                 from .legacy import legacy_request
                 params = legacy_request(params)
-                jsonschema.validate(params, request_schema)
+                request_validator.validate(params)
         except (ValueError, UnicodeError, RecursionError, jsonschema.ValidationError, ApiError) as error:
             if not allowed:
                 return response(None, '403 Forbidden', empty=True)
@@ -341,3 +341,6 @@ request_schema = {
     },
     "required": ["action"],
 }
+
+# jsonschema.validate() would check the schema itself again for every request.
+request_validator = jsonschema.validators.validator_for(request_schema)(request_schema)
